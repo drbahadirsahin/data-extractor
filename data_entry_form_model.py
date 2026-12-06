@@ -404,8 +404,10 @@ def form_contexts_by_form(
                 append_context(form_contexts, value_event, "", "")
         for event_id, repeat_instrument, instance in (additional_contexts_by_form or {}).get(form_name, []):
             append_context(form_contexts, event_id, repeat_instrument, instance)
-        if not form_contexts:
-            if not mapped_events:
+        if not form_contexts and not mapped_events:
+            # A repeating form of a classic (event-less) project has no context until
+            # its first instance is added; a plain context would save data unrepeated.
+            if not form_context_allows_repeat(form_name, "", repeating_form_event_map=repeating_form_event_map):
                 form_contexts.append(("", "", ""))
         contexts[form_name] = form_contexts
     return contexts

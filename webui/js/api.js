@@ -1,0 +1,45 @@
+// The only door between the screens and the program's core.
+// Inside the desktop app calls go to Python over the bridge; opened in a plain
+// browser (scripts/serve_webui.py) the same calls are answered with sample data.
+import { inDesktop, call } from "./bridge.js";
+import { mockApi } from "./api-mock.js";
+import * as D from "./mock-data.js";
+
+export const desktop = inDesktop();
+
+const notYet = async () => {
+  const err = new Error("Bu bölüm yeni arayüze henüz taşınmadı. Klasik arayüzden kullanabilirsiniz.");
+  err.code = "not_ported";
+  throw err;
+};
+
+const desktopApi = {
+  session: () => call("session"),
+  setProject: (id) => call("setProject", id),
+  setDagSelection: (ids) => call("setDagSelection", ids),
+
+  records: (search) => call("records", search || ""),
+  recordsProgress: (ids) => call("recordsProgress", ids),
+  record: (id) => call("record", id),
+  form: (id, key) => call("form", id, key),
+  evaluate: (id, key, values) => call("evaluate", id, key, values),
+  saveForm: (id, key, values) => call("saveForm", id, key, values),
+  addRepeat: (id, kind, event, form) => call("addRepeat", id, kind, event || "", form || ""),
+  discardChanges: (id) => call("discardChanges", id),
+
+  // Long jobs: Python adds its own progress/cancel arguments, so send only ours.
+  send: (ids) => call("send", ids && ids.length ? ids : null),
+  sync: (onProgress) => (onProgress ? call("sync", onProgress) : call("sync")),
+  createRecord: (tc, dag) => call("createRecord", tc, dag || null),
+
+  openClassic: () => call("openClassic"),
+
+  // Not moved to the new interface yet; their screens point to the classic window.
+  aiFill: notYet, scan: notYet, submit: notYet, excelImport: notYet,
+  validateToken: notYet, testModel: notYet, checkUpdates: notYet,
+};
+
+export const api = desktop ? desktopApi : mockApi;
+
+// Sample content still used by screens that are not connected yet.
+export { D as data };

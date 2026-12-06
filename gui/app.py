@@ -21,13 +21,22 @@ def launch_gui(argv: list[str] | None = None) -> int:
     log_path = install_startup_logging()
     logging.info("Launching LLM Extractor")
     runtime = bootstrap_runtime()
+    ui_mode = resolve_ui_mode(runtime.app_config, argv or sys.argv)
+    if ui_mode == "web":
+        from webshell.launch import prepare_web_engine
+
+        prepare_web_engine(runtime.app_config)
     app = QApplication(argv or sys.argv)
     logging.info("Qt platform: %s", app.platformName())
     install_qt_translations(app, runtime.settings.ui.language, QLibraryInfo, QLocale, QTranslator)
     app.setApplicationName("LLM Extractor")
     app.setApplicationVersion(app_version(runtime.app_config))
 
-    if resolve_ui_mode(runtime.app_config, argv or sys.argv) == "legacy":
+    if ui_mode == "web":
+        from webshell.launch import create_web_window
+
+        window = create_web_window(runtime)
+    elif ui_mode == "legacy":
         from gui.main_window import MainWindow
         from gui.styles import APP_STYLE
 
@@ -68,6 +77,8 @@ def resolve_ui_mode(app_config: dict, argv: list[str] | None = None) -> str:
     argv = argv or []
     if "--legacy-ui" in argv or "--dev-ui" in argv:
         return "legacy"
+    if "--web-ui" in argv:
+        return "web"
     env_mode = os.getenv("LLM_EXTRACTOR_UI_MODE")
     if env_mode:
         return normalize_ui_mode(env_mode)
@@ -79,6 +90,8 @@ def normalize_ui_mode(value: str) -> str:
     normalized = str(value).strip().lower()
     if normalized in {"legacy", "dev", "developer", "advanced"}:
         return "legacy"
+    if normalized in {"web", "new"}:
+        return "web"
     return "clinical"
 
 

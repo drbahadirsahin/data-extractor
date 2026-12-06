@@ -1,0 +1,268 @@
+// Sample answers for the browser prototype (scripts/serve_webui.py).
+// Same calls and shapes as the desktop bridge in api.js, answered from mock-data.js.
+import * as D from "./mock-data.js";
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const hasVal = (v) => (Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null && String(v).trim() !== "");
+const clone = (x) => JSON.parse(JSON.stringify(x));
+
+const state = { project: "17", dag: "marmara", dagSelection: ["marmara"], lastSync: "Bugün 09:30", nextId: 15 };
+const inView = (r) => !projectOf().dags.length || state.dagSelection.includes(r.dag);
+
+const projectOf = () => D.PROJECTS.find((p) => p.id === state.project);
+const dagName = (id) => projectOf().dags.find((d) => d.id === id)?.name || "Grup yok";
+const eventOf = (id) => D.EVENTS.find((e) => e.id === id);
+const ctxOf = (key) => {
+  const [event, ei, form, fi] = key.split(":");
+  return { event, ei: +ei, form, fi: +fi };
+};
+
+function evaluate(form, values) {
+  const visible = {};
+  const calc = {};
+  let filled = 0, missing = 0, required = 0;
+  for (const f of D.fieldsOf(form)) {
+    const show = !f.show || f.show(values);
+    visible[f.name] = show;
+    if (!show) continue;
+    if (f.type === "calc") {
+      calc[f.name] = f.calc(values);
+      continue;
+    }
+    if (f.type === "readonly") continue;
+    if (hasVal(values[f.name])) filled++;
+    if (f.req) {
+      required++;
+      if (!hasVal(values[f.name])) missing++;
+    }
+  }
+  const status = filled === 0 ? "empty" : missing ? "partial" : "complete";
+  return { visible, calc, status, required, missing };
+}
+
+function ctxStatus(id, c) {
+  const v = D.VALUES[id][D.ctxKey(c)];
+  if (!v) return D.FORMS[c.form].repeating && c.fi > 1 ? "draft" : "empty";
+  return evaluate(c.form, v).status;
+}
+
+function progress(id) {
+  const ctxs = D.contextsOf(id);
+  return { complete: ctxs.filter((c) => ctxStatus(id, c) === "complete").length, total: ctxs.length };
+}
+
+const summary = (rec) => ({
+  id: rec.id, label: rec.birthYear ? `${rec.initials} · ${rec.birthYear}` : "", dag: rec.dag,
+  pending: rec.pending || 0, conflict: rec.state === "conflict", state: rec.state, updated: rec.updated,
+  sendError: rec.pending ? rec.sendError || null : null,
+});
+
+function dynamicChoices(id, field) {
+  if (field.name !== "lezyon_mr") return [];
+  const mr = D.VALUES[id]["basvuru:1:mr:1"];
+  if (!mr?.tani_mr_tarihi) return [];
+  const [y, m, d] = mr.tani_mr_tarihi.split("-");
+  const power = D.FORMS.mr.sections[0].fields[1].choices.find((c) => c.code === mr.tani_mr_gucu)?.label || "";
+  return [{ code: mr.tani_mr_tarihi, label: `${d}.${m}.${y} · ${power}`.trim() }];
+}
+
+export const mockApi = {
+  async session() {
+    const p = projectOf();
+    const pending = D.RECORDS.filter((r) => inView(r) && r.state !== "conflict").reduce((n, r) => n + (r.pending || 0), 0);
+    return {
+      connected: true, desktop: false, pendingRecords: D.RECORDS.filter((r) => r.pending).length,
+      project: { id: p.id, name: p.name }, projects: D.PROJECTS.map(({ id, name, user, dag }) => ({ id, name, user, dagName: dag ? dagName(dag) : "Grup yok" })),
+      user: p.user, dag: state.dag, dagName: dagName(state.dag), dags: p.dags, canSwitchDag: p.canSwitchDag,
+      dagSelection: p.dags.length ? state.dagSelection : [],
+      lastSync: state.lastSync, pending, apiUrl: D.API_URL, apiUrlLocked: true, version: "0.3.0-dev", channel: "early",
+    };
+  },
+  async setDagSelection(ids) {
+    await wait(150);
+    if (!ids.length) throw Object.assign(new Error("En az bir grup seçin."), { code: "no_dag_selected" });
+    state.dagSelection = projectOf().dags.map((d) => d.id).filter((id) => ids.includes(id));
+    return mockApi.session();
+  },
+  async setProject(id) { await wait(300); state.project = id; return mockApi.session(); },
+
+  async records() {
+    // Records of the data access groups the user picked.
+    return D.RECORDS.filter(inView).map(summary);
+  },
+
+  async recordsProgress(ids) {
+    return Object.fromEntries(ids.map((id) => [id, progress(id)]));
+  },
+
+  async record(id) {
+    const rec = summary(D.RECORDS.find((r) => r.id === id));
+    const inst = D.INSTANCES[id];
+    const repeatOptions = [];
+    const events = D.EVENTS.map((ev) => {
+      const count = ev.repeating ? inst[ev.id] || 0 : 1;
+      if (ev.repeating) repeatOptions.push({ kind: "event", event: ev.id, form: "", label: `Yeni ${ev.label.toLocaleLowerCase("tr")}`, next: String(count + 1) });
+      const instances = [];
+      for (let ei = 1; ei <= count; ei++) {
+        instances.push({ n: ev.repeating ? String(ei) : "", forms: ev.forms.map((form) => {
+          const repeating = !!D.FORMS[form].repeating;
+          const n = repeating ? Math.max(inst[`${ev.id}/${form}`] || 0, 1) : 1;
+          if (repeating && ei === 1) repeatOptions.push({ kind: "form", event: ev.id, form, label: `Yeni ${D.FORMS[form].label.toLocaleLowerCase("tr")}`, next: String(n + 1) });
+          const items = [];
+          for (let fi = 1; fi <= n; fi++) {
+            const c = { event: ev.id, ei, form, fi };
+            items.push({ key: D.ctxKey(c), fi: repeating ? String(fi) : "", status: ctxStatus(id, c) });
+          }
+          return { name: form, label: D.FORMS[form].label, repeating, items };
+        }) });
+      }
+      return { id: ev.id, label: ev.label, repeating: !!ev.repeating, instances };
+    });
+    const ctxs = D.contextsOf(id);
+    return { ...rec, ...progress(id), total: ctxs.length, events, repeatOptions };
+  },
+
+  async form(id, key) {
+    const c = ctxOf(key);
+    const def = D.FORMS[c.form];
+    const ev = eventOf(c.event);
+    const sections = def.sections.map((s) => ({ title: s.title, fields: s.fields.map(({ show, calc, ...f }) => (f.type === "dynamic" ? { ...f, choices: dynamicChoices(id, f) } : f)) }));
+    const values = clone(D.VALUES[id][D.ctxKey(c)] || {});
+    if (c.form === "hasta_bilgileri" && !values.record_id) values.record_id = id;
+    return {
+      key, record: id, form: c.form, label: def.label, repeating: !!def.repeating, instance: def.repeating ? String(c.fi) : "",
+      eventLabel: ev.label + (ev.repeating ? ` ${c.ei}` : ""), sections, values,
+      completion: D.FORM_STATUS[`${id}|${key}`] || "0", ...evaluate(c.form, values),
+    };
+  },
+
+  async evaluate(id, key, values) {
+    return evaluate(ctxOf(key).form, values);
+  },
+
+  async saveForm(id, key, values) {
+    await wait(250);
+    const before = D.VALUES[id][key] || {};
+    const changed = Object.keys({ ...before, ...values }).filter((k) => JSON.stringify(before[k] ?? "") !== JSON.stringify(values[k] ?? "")).length;
+    D.VALUES[id][key] = clone(values);
+    const rec = D.RECORDS.find((r) => r.id === id);
+    if (changed) {
+      rec.pending = (rec.pending || 0) + changed;
+      if (rec.state !== "conflict") rec.state = "pending";
+      rec.updated = "Şimdi";
+    }
+    return { changed };
+  },
+
+  async send(ids) {
+    await wait(900);
+    let sent = 0;
+    const failed = [];
+    for (const rec of D.RECORDS) {
+      if (ids && !ids.includes(rec.id)) continue;
+      if (rec.state === "conflict") continue;
+      if (rec.sendError) {
+        failed.push({ record: rec.id, ...rec.sendError });
+        continue;
+      }
+      sent += rec.pending || 0;
+      rec.pending = 0;
+      if (rec.state === "pending") rec.state = "synced";
+    }
+    return { sent, skippedConflicts: 0, failed };
+  },
+
+  async sync(onProgress) {
+    // Like the desktop: one server pass per selected group.
+    const groups = projectOf().dags.filter((d) => state.dagSelection.includes(d.id));
+    const total = 460;
+    for (let i = 0; i < Math.max(groups.length, 1); i++) {
+      onProgress && onProgress("dag", i, groups.length, groups[i]?.name || "");
+      await wait(500);
+    }
+    state.lastSync = new Date().toISOString();
+    return { checked: total, pulled: 3, conflicts: D.RECORDS.filter((r) => r.state === "conflict").length, lastSync: state.lastSync };
+  },
+
+  async discardChanges(id) {
+    await wait(200);
+    const rec = D.RECORDS.find((r) => r.id === id);
+    const discarded = rec.pending || 0;
+    Object.assign(rec, { pending: 0, state: "synced", sendError: null });
+    return { discarded };
+  },
+
+  async addRepeat(id, kind, event, form) {
+    const inst = D.INSTANCES[id];
+    if (kind === "form") {
+      const key = `${event}/${form}`;
+      inst[key] = Math.max(inst[key] || 0, 1) + 1;
+      return { key: D.ctxKey({ event, ei: 1, form, fi: inst[key] }), label: `${D.FORMS[form].label} ${inst[key]}` };
+    }
+    inst[event] = (inst[event] || 0) + 1;
+    return { key: D.ctxKey({ event, ei: inst[event], form: eventOf(event).forms[0], fi: 1 }), label: `${eventOf(event).label} ${inst[event]}` };
+  },
+
+  async createRecord(tc, dag) {
+    await wait(700);
+    if (tc === "10000000146") return { created: false, id: "17-6" };
+    const id = `17-${state.nextId++}`;
+    D.RECORDS.unshift({ id, initials: "—", birthYear: "", dag, done: 0, state: "synced", updated: "Şimdi", pending: 0 });
+    if (dag && !state.dagSelection.includes(dag)) state.dagSelection.push(dag);
+    D.VALUES[id] = { "basvuru:1:hasta_bilgileri:1": { record_id: id } };
+    D.INSTANCES[id] = { izlem: 0, "basvuru/mr_lezyon": 1 };
+    return { id, created: true };
+  },
+
+  async aiFill({ form, fields }, onProgress) {
+    const steps = ["Belgeler okunuyor", "Metin hazırlanıyor", "Yapay zekâ yanıtı bekleniyor", "Değerler REDCap biçimine çevriliyor"];
+    for (let i = 0; i < steps.length; i++) {
+      onProgress && onProgress(i, steps.length, steps[i]);
+      await wait(650);
+    }
+    return (D.AI_SUGGESTIONS[form] || []).filter((s) => fields.includes(s.field));
+  },
+
+  async scan(queue, onProgress) {
+    const out = {};
+    for (let i = 0; i < queue.length; i++) {
+      for (let d = 0; d < queue[i].docs.length; d++) {
+        onProgress && onProgress(i, d, queue.length);
+        await wait(550);
+      }
+      out[queue[i].id] = clone(D.SCAN_RESULTS[queue[i].id] || D.SCAN_RESULTS.q3);
+    }
+    onProgress && onProgress(queue.length, 0, queue.length);
+    return out;
+  },
+
+  async submit(patients, onProgress) {
+    const done = [];
+    for (let i = 0; i < patients.length; i++) {
+      onProgress && onProgress(i, patients.length);
+      await wait(600);
+      const p = patients[i];
+      const label = p.label || (p.mode === "new" ? "Yeni hasta" : p.idType === "record" ? "Kayıt " + p.identifier : "Kayıtlı hasta");
+      done.push(p.mode === "new" ? { label, record: `17-${state.nextId++}`, created: true } : { label, record: p.idType === "record" ? p.identifier : "17-6", created: false });
+    }
+    return { done, repaired: 1, warnings: ["PSA değeri “12,6” REDCap için “12.6” olarak gönderildi."] };
+  },
+
+  async excelImport(onProgress) {
+    for (let i = 0; i <= 10; i++) {
+      onProgress && onProgress(i, 10);
+      await wait(120);
+    }
+    return clone(D.EXCEL_RESULTS);
+  },
+
+  async validateToken(token) {
+    await wait(800);
+    if (token.trim().length < 8) throw new Error("Anahtar geçersiz görünüyor. REDCap'ten kopyaladığınız 32 karakterlik anahtarı yapıştırın.");
+    return { projectId: "31", projectName: "Mesane Tümörü Kayıt Projesi", user: "dr.ornek", dagName: "Marmara Üroloji" };
+  },
+
+  async testModel() { await wait(900); return { ok: true, latencyMs: 820 }; },
+  async checkUpdates() { await wait(900); return { latest: true }; },
+  async openClassic() { await wait(200); return true; },
+};

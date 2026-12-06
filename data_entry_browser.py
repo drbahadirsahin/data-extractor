@@ -90,11 +90,18 @@ class DataEntryRecordBrowser:
         label_fields: Iterable[str] | None = None,
         limit: int = 100,
         offset: int = 0,
+        records: Iterable[str] | None = None,
     ) -> list[RecordSummary]:
         self.store.initialize()
         project_id = str(project_id)
         params: list[Any] = [project_id, project_id, project_id, project_id]
         filters = ["records.project_id = ?"]
+        if records is not None:
+            wanted = [str(item) for item in records]
+            if not wanted:
+                return []
+            filters.append(f"records.record IN ({', '.join('?' for _ in wanted)})")
+            params.extend(wanted)
         dag_filter_values = unique_non_empty([dag_unique_name, *(dag_identifiers or [])])
         if dag_filter_values:
             placeholders = ", ".join("?" for _ in dag_filter_values)

@@ -556,6 +556,59 @@ class DataEntryStore:
                 dirty=False,
             )
 
+    def discard_record_changes(self, project_id: str, record: str) -> int:
+        """Undo the queued local edits of one record, putting back the values they replaced.
+
+        Edits are undone newest first, so a field edited twice ends at its value
+        before the first edit. Returns the number of edits undone.
+        """
+        project_id = str(project_id)
+        record = str(record)
+        with self.connect() as db:
+            changes = db.execute(
+                """
+                SELECT id, event_id, field_name, repeat_instrument, instance, old_value
+                FROM pending_changes
+                WHERE project_id = ? AND record = ? AND status = 'queued'
+                ORDER BY created_at DESC, id DESC
+                """,
+                (project_id, record),
+            ).fetchall()
+            for change in changes:
+                key = (
+                    project_id,
+                    change["event_id"],
+                    record,
+                    change["field_name"],
+                    change["repeat_instrument"],
+                    change["instance"],
+                )
+                where = "project_id = ? AND event_id = ? AND record = ? AND field_name = ? AND repeat_instrument = ? AND instance = ?"
+                if change["old_value"] is None:
+                    db.execute(f"DELETE FROM redcap_data_values WHERE {where}", key)
+                else:
+                    db.execute(f"UPDATE redcap_data_values SET value = ? WHERE {where}", (change["old_value"], *key))
+                db.execute("UPDATE pending_changes SET status = 'discarded' WHERE id = ?", (change["id"],))
+            if changes:
+                db.execute(
+                    "UPDATE redcap_data_values SET dirty = 0, source = 'remote' WHERE project_id = ? AND record = ? AND dirty = 1",
+                    (project_id, record),
+                )
+                self._upsert_record_sync_state(db, project_id=project_id, record=record, dirty=False)
+        return len(changes)
+
+    def set_record_dag(self, project_id: str, record: str, dag_unique_name: str | None) -> None:
+        """Remember which data access group a record belongs to (e.g. a record just created)."""
+        if not dag_unique_name:
+            return
+        with self.connect() as db:
+            self._upsert_record_sync_state(
+                db,
+                project_id=str(project_id),
+                record=str(record),
+                dag_unique_name=str(dag_unique_name),
+            )
+
     def compare_remote_manifest(self, manifest: Iterable[RemoteRecordManifest]) -> SyncDelta:
         to_pull: list[str] = []
         conflicts: list[str] = []

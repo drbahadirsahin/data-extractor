@@ -1029,6 +1029,14 @@ def write_project_config(
         "select_choices_or_calculations",
     ]
     rows = [
+        # REDCap always puts the record ID field first; sending relies on that.
+        {
+            "field_name": "record_id",
+            "form_name": "hasta_bilgileri",
+            "field_type": "text",
+            "field_label": "Kayit no",
+            "select_choices_or_calculations": "",
+        },
         {
             "field_name": "hasta_ad",
             "form_name": "hasta_bilgileri",

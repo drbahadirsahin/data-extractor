@@ -16,6 +16,12 @@ from redcap_client import (
     load_redcap_user_context_module_config,
 )
 from settings_store import RedcapProjectToken
+from services.projects import (  # noqa: F401 - re-exported for older callers and tests
+    apply_user_context_to_project_token,
+    normalize_dag_option,
+    redcap_dag_option_to_dict,
+    upsert_project_token,
+)
 from workspace_flow import ensure_project_config
 
 
@@ -2620,31 +2626,6 @@ def format_project_user_context(project: RedcapProjectToken, language: str) -> s
     return tr("clinical_user_context", language, username=username, dag=dag)
 
 
-def apply_user_context_to_project_token(project: RedcapProjectToken, context: Any) -> None:
-    if context is None:
-        return
-    project.username = getattr(context, "username", None)
-    project.data_access_group_id = getattr(context, "data_access_group_id", None)
-    project.data_access_group = getattr(context, "data_access_group", None)
-    project.data_access_group_unique_name = getattr(context, "data_access_group_unique_name", None)
-    project.can_switch_data_access_group = getattr(context, "can_switch_data_access_group", None)
-    project.available_data_access_groups = [
-        redcap_dag_option_to_dict(option)
-        for option in (getattr(context, "available_data_access_groups", None) or [])
-    ]
-
-
-def redcap_dag_option_to_dict(option: Any) -> dict[str, Any]:
-    return {
-        "data_access_group_id": getattr(option, "data_access_group_id", None),
-        "data_access_group": getattr(option, "data_access_group", None),
-        "data_access_group_unique_name": getattr(option, "data_access_group_unique_name", None),
-        "active": bool(getattr(option, "active", False)),
-        "switchable": bool(getattr(option, "switchable", False)),
-        "no_assignment": bool(getattr(option, "no_assignment", False)),
-    }
-
-
 def configure_dag_switch_combo(combo: Any, project: RedcapProjectToken | None, language: str) -> None:
     from PySide6.QtCore import Qt
 
@@ -2776,27 +2757,6 @@ def combo_item_data(combo: Any) -> list[dict[str, Any]]:
     return items
 
 
-def normalize_dag_option(option: dict[str, Any], project: RedcapProjectToken | None) -> dict[str, Any]:
-    normalized = {
-        "data_access_group_id": option.get("data_access_group_id"),
-        "data_access_group": option.get("data_access_group"),
-        "data_access_group_unique_name": option.get("data_access_group_unique_name"),
-        "active": bool(option.get("active")),
-        "switchable": bool(option.get("switchable")),
-        "no_assignment": bool(option.get("no_assignment")),
-    }
-    if project is not None and not normalized["active"]:
-        normalized["active"] = any(
-            [
-                normalized["data_access_group_unique_name"]
-                and normalized["data_access_group_unique_name"] == project.data_access_group_unique_name,
-                normalized["data_access_group_id"] and normalized["data_access_group_id"] == project.data_access_group_id,
-                normalized["no_assignment"] and not project.data_access_group_unique_name and not project.data_access_group_id,
-            ]
-        )
-    return normalized
-
-
 def dag_option_label(option: dict[str, Any], language: str) -> str:
     if option.get("no_assignment"):
         return tr("clinical_dag_no_assignment", language)
@@ -2819,9 +2779,3 @@ def current_redcap_project_token(settings: Any) -> RedcapProjectToken | None:
     return None
 
 
-def upsert_project_token(tokens: list[RedcapProjectToken], project: RedcapProjectToken) -> None:
-    for index, item in enumerate(tokens):
-        if item.project_id == project.project_id:
-            tokens[index] = project
-            return
-    tokens.append(project)

@@ -100,6 +100,7 @@ def run_pyinstaller(name: str, staged_config: Path, dist_dir: Path, version: str
         f"{ROOT / 'project_config_blank.json'}{separator}.",
         f"{ROOT / 'prostate_dictionary.csv'}{separator}.",
         f"{ROOT / 'gui' / 'assets'}{separator}gui/assets",
+        f"{ROOT / 'webui'}{separator}webui",
     ]
     command = [
         sys.executable,
@@ -132,6 +133,7 @@ def run_macos_pyinstaller(name: str, staged_config: Path, dist_dir: Path, versio
         (str(ROOT / "project_config_blank.json"), "."),
         (str(ROOT / "prostate_dictionary.csv"), "."),
         (str(ROOT / "gui" / "assets"), "gui/assets"),
+        (str(ROOT / "webui"), "webui"),
     ]
     info_plist = {
         "CFBundleDisplayName": "LLM Extractor",

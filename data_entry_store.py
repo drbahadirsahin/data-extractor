@@ -311,6 +311,13 @@ class DataEntryStore:
             ).fetchone()
         return str(row["record"]) if row is not None else None
 
+    def record_has_identity(self, project_id: str, record: str) -> bool:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT 1 FROM identity_index WHERE project_id = ? AND record = ? LIMIT 1", (str(project_id), str(record))
+            ).fetchone()
+        return row is not None
+
     def records_with_identity(self, project_id: str) -> set[str]:
         with self.connect() as db:
             rows = db.execute("SELECT record FROM identity_index WHERE project_id = ?", (str(project_id),)).fetchall()

@@ -51,6 +51,7 @@ class FakeIdentityServer:
         self.allowed_groups = allowed_groups
         self.links: dict[str, bytes] = {}
         self.groups: dict[str, str | None] = {}
+        self.unlinked: dict[str, str | None] = {}  # records with no identity yet, and their group
         self.devices: set[str] = set()
         self.revoked: set[str] = set()
         self.offline = False
@@ -69,6 +70,10 @@ class FakeIdentityServer:
     def add_patient(self, record: str, tc: str, group: str | None = None) -> None:
         self.links[str(record)] = identity_key(tc, HashProfile.from_payload(FAST_PROFILE))
         self.groups[str(record)] = group
+
+    def add_record(self, record: str, group: str | None = None) -> None:
+        """A REDCap record that no patient is bound to yet."""
+        self.unlinked[str(record)] = group
 
     def can_see(self, group: str | None) -> bool:
         return self.allowed_groups is None or group in self.allowed_groups
@@ -159,10 +164,25 @@ class FakeIdentityClient:
         return results
 
     def link(self, device_id: str, record: str, sealed: str, *, replace: bool = False) -> dict[str, Any]:
+        """attach() of the module: the same checks in the same order."""
         self._enter("link-identity", device_id)
+        server = self.server
+        if record not in server.links and record not in server.unlinked:
+            raise IdentityRegistryError("no record", code="record_not_found", status=404)
+        group = server.groups.get(record, server.unlinked.get(record))
+        if not server.can_see(group):
+            raise IdentityRegistryError("not yours", code="record_not_accessible", status=403)
         x = self._open(sealed)
-        other = next((rec for rec, value in self.server.links.items() if value == x), None)
+        other = next((rec for rec, value in server.links.items() if value == x), None)
         if other is not None and other != record:
-            raise IdentityRegistryError("dup", code="duplicate_identity", status=409, extra={"record": other, "accessible": True})
-        self.server.links[record] = x
-        return {"outcome": "attached", "record": record}
+            visible = server.can_see(server.groups.get(other))
+            raise IdentityRegistryError("dup", code="duplicate_identity", status=409, extra={"record": other, "accessible": visible})
+        if other == record:
+            return {"outcome": "unchanged", "record": record}
+        if record in server.links and not replace:
+            raise IdentityRegistryError("bound", code="record_has_other_identity", status=409, extra={"record": record, "accessible": True})
+        outcome = "replaced" if record in server.links else "attached"
+        server.links[record] = x
+        server.groups[record] = group
+        server.unlinked.pop(record, None)
+        return {"outcome": outcome, "record": record}

@@ -6,7 +6,12 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const hasVal = (v) => (Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null && String(v).trim() !== "");
 const clone = (x) => JSON.parse(JSON.stringify(x));
 
-const state = { project: "17", dag: "marmara", dagSelection: ["marmara"], lastSync: "Bugün 09:30", nextId: 15, tcIndex: { "10000000146": "17-6" } };
+const state = {
+  project: "17", dag: "marmara", dagSelection: ["marmara"], lastSync: "Bugün 09:30", nextId: 15,
+  tcIndex: { "10000000146": "17-6" },
+  // Older records nobody has bound to a patient yet.
+  unlinked: new Set(["17-2", "17-7", "17-9", "17-12"]),
+};
 const inView = (r) => !projectOf().dags.length || state.dagSelection.includes(r.dag);
 
 const projectOf = () => D.PROJECTS.find((p) => p.id === state.project);
@@ -56,6 +61,7 @@ const summary = (rec) => ({
   pending: rec.pending || 0, conflict: rec.state === "conflict", state: rec.state, updated: rec.updated,
   sendError: rec.pending ? rec.sendError || null : null,
   provisional: !!rec.provisional, mergeReview: !!rec.mergeReview,
+  identity: rec.provisional ? "provisional" : state.unlinked.has(rec.id) ? "none" : "linked",
 });
 const tcValid = (s) => /^[1-9]\d{10}$/.test(s || "");
 
@@ -191,6 +197,21 @@ export const mockApi = {
       if (rec.state === "pending") rec.state = "synced";
     }
     return { sent, skippedConflicts: 0, failed, identity };
+  },
+
+  async linkIdentity(id, tc, replace) {
+    await wait(600);
+    // Prototype: 10000000078 belongs to a record in a group the user cannot see.
+    if (tc === "10000000078") return { outcome: "duplicate", record: "17-412", accessible: false };
+    const current = state.tcIndex[tc];
+    if (current === id) return { outcome: "unchanged", record: id };
+    if (current) return { outcome: "duplicate", record: current, accessible: true };
+    const linked = !state.unlinked.has(id);
+    if (linked && !replace) return { outcome: "other_identity", record: id };
+    for (const [known, rid] of Object.entries(state.tcIndex)) if (rid === id) delete state.tcIndex[known];
+    state.tcIndex[tc] = id;
+    state.unlinked.delete(id);
+    return { outcome: linked ? "replaced" : "attached", record: id };
   },
 
   async resolveMerge(id, keepServer) {

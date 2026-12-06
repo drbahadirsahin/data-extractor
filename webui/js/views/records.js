@@ -208,6 +208,7 @@ export function RecordsView() {
     conflict: rows.filter((r) => r.state === "conflict").length,
     review: rows.filter((r) => r.state === "review").length,
     provisional: rows.filter((r) => r.provisional).length,
+    unlinked: rows.filter((r) => r.identity === "none").length,
   };
   const nq = tcQuery ? "" : norm(q);
   const list = rows.filter((r) => {
@@ -217,6 +218,7 @@ export function RecordsView() {
     if (filter === "conflict" && r.state !== "conflict") return false;
     if (filter === "review" && r.state !== "review") return false;
     if (filter === "provisional" && !r.provisional) return false;
+    if (filter === "unlinked" && r.identity !== "none") return false;
     return !nq || norm(`${r.id} ${r.label} ${dagName(r.dag)}`).includes(nq);
   });
   // Next/previous in the record screen follow the list as the user sees it.
@@ -229,6 +231,7 @@ export function RecordsView() {
     counts.failed && { code: "failed", label: "Gönderilemeyen" },
     counts.review && { code: "review", label: "Farkları seçilecek" },
     counts.provisional && { code: "provisional", label: "Geçici" },
+    counts.unlinked && { code: "unlinked", label: "T.C. bağlanmamış" },
   ].filter(Boolean);
 
   return html`<div class="page"><div class="page-in">

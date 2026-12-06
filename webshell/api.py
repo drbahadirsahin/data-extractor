@@ -105,6 +105,11 @@ class WebApi:
         self._push("pending", self.data.pending_total()["changes"])
         return result
 
+    @expose("linkIdentity", kind="job")
+    def link_identity(self, record_id: str, tc_identity_no: str, replace: bool = False, progress: Any = None, cancelled: Any = None) -> dict[str, Any]:
+        """Bind an existing record to its patient's T.C. kimlik no."""
+        return self.data.link_identity(str(record_id), str(tc_identity_no or ""), replace=bool(replace))
+
     @expose("resolveMerge")
     def resolve_merge(self, record_id: str, keep_server: list[str] | None = None) -> dict[str, Any]:
         """Finish reviewing a record that took over a provisional record's values."""

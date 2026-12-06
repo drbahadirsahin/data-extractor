@@ -1,8 +1,8 @@
 import { html, useState, useEffect } from "../lib.js";
 import { icon, StatusIcon } from "../icons.js";
 import { api, desktop, data as D } from "../api.js";
-import { S, set, useStore, go, toast, bump } from "../store.js";
-import { useLoad, hasVal, sameVal, displayValue, confirmBox, Combo, DropZone, FileList, editRules, ruleSummary, errorText, dagNameOf } from "../ui.js";
+import { S, set, useStore, go, toast, bump, openModal, closeModal } from "../store.js";
+import { useLoad, hasVal, sameVal, displayValue, confirmBox, Combo, DropZone, FileList, editRules, ruleSummary, errorText, dagNameOf, Modal, tcValid } from "../ui.js";
 import { stateBadge, openRecord, refreshSession, sendReport } from "./records.js";
 
 const clone = (x) => JSON.parse(JSON.stringify(x));
@@ -175,6 +175,8 @@ function RecordHead({ tree }) {
     <button class="btn ghost back" aria-label="Kayıtlara dön" onClick=${() => go("records")}>${icon("arrowLeft")}<span class="back-lbl">Kayıtlar</span></button>
     <div class="rec-id"><span class="rid">${tree.id}</span><span class="rec-meta">${[label, group].filter(Boolean).join(" · ")}</span></div>
     ${stateBadge(tree)}
+    ${tree.identity === "none" && html`<button class="btn sm" title="Bu kayıt henüz bir hastaya bağlı değil" onClick=${() => linkIdentity(tree)}>${icon("user")} T.C. bağla</button>`}
+    ${tree.identity === "linked" && html`<button class="btn ghost sm id-linked" title="Kayıt bir hastaya bağlı; değiştirmek için tıklayın" onClick=${() => linkIdentity(tree)}>${icon("check")} T.C. bağlı</button>`}
     <div class="spacer"></div>
     <div class="pager">
       <button class="icon-btn" aria-label="Önceki kayıt" title="Önceki kayıt" disabled=${!prev} onClick=${() => goTo(prev)}>${icon("chevLeft")}</button>
@@ -277,6 +279,64 @@ async function discardChanges(tree) {
     await refreshSession();
     bump();
   }
+}
+
+// ---------- binding a record to its patient ----------
+function LinkIdentityModal({ tree }) {
+  const [tc, setTc] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [answer, setAnswer] = useState(null);
+  const ok = tcValid(tc);
+  const linked = tree.identity === "linked";
+  const link = async (replace) => {
+    setBusy(true);
+    setError("");
+    try {
+      const res = await api.linkIdentity(tree.id, tc, replace);
+      if (["attached", "replaced", "unchanged"].includes(res.outcome)) closeModal(res);
+      else setAnswer(res);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const other = answer?.outcome === "other_identity";
+  return html`<${Modal} title=${linked ? "Hasta kimliğini değiştir" : "Kaydı hastaya bağla"} onClose=${() => closeModal(null)}
+    footer=${html`<button class="btn ghost" onClick=${() => closeModal(null)}>Vazgeç</button>
+      ${other
+        ? html`<button class="btn danger" disabled=${busy} onClick=${() => link(true)}>${busy ? "Değiştiriliyor…" : "Yine de değiştir"}</button>`
+        : html`<button class="btn primary" disabled=${!ok || busy} onClick=${() => link(false)}>${busy ? "Kontrol ediliyor…" : "Bağla"}</button>`}`}>
+    <p>${linked
+      ? "Bu kayıt bir hastaya bağlı. Yanlış hastaya bağlandıysa doğru T.C. kimlik numarasını girin."
+      : "Bu kayıt henüz bir hastaya bağlı değil. Hastanın T.C. kimlik numarasını girdiğinizde aynı hasta için bu projede ikinci bir kayıt açılamaz ve hasta internet yokken de aranabilir."}</p>
+    <div class="fld">
+      <label for="li-tc">T.C. kimlik numarası</label>
+      <input id="li-tc" class="input w-m" inputmode="numeric" maxlength="11" autocomplete="off" value=${tc}
+        onInput=${(e) => { setTc(e.target.value.replace(/\D/g, "")); setAnswer(null); }} />
+      ${tc.length === 11 && !ok ? html`<span class="err">Bu numara geçerli bir T.C. kimlik numarası değil.</span>`
+        : html`<span class="help">Numaranın kendisi hiçbir yerde saklanmaz. Bağlamak için internet bağlantısı gerekir.</span>`}
+    </div>
+    ${error && html`<div class="notice danger">${icon("alert")}<div class="txt">${error}</div></div>`}
+    ${answer?.outcome === "duplicate" && answer.accessible && html`<div class="notice warn">${icon("alert")}<div class="txt">
+      <strong>Bu hasta bu projede zaten ${answer.record} numaralı kayıtta.</strong>
+      <span> Bir hastanın tek kaydı olabilir; bu kayıt bağlanmadı. İki kayıt aynı hastaya aitse REDCap'te birleştirilmeleri gerekir.</span></div>
+      <button class="btn sm" onClick=${() => { closeModal(null); openRecord(answer.record); }}>Kaydı aç</button></div>`}
+    ${answer?.outcome === "duplicate" && !answer.accessible && html`<div class="notice danger">${icon("lock")}<div class="txt">
+      <strong>Bu hasta bu projede erişiminiz olmayan bir grupta kayıtlı (kayıt ${answer.record}).</strong>
+      <span> Bu kayıt bağlanmadı. Gerekirse REDCap yöneticinize kayıt numarasıyla başvurun.</span></div></div>`}
+    ${other && html`<div class="notice warn">${icon("alert")}<div class="txt">
+      <strong>Bu kayıt başka bir hastaya bağlı.</strong>
+      <span> Değiştirirseniz kayıt bu T.C. kimlik numarasının hastasına bağlanır, önceki bağlantı kaldırılır.</span></div></div>`}
+  <//>`;
+}
+
+async function linkIdentity(tree) {
+  const res = await openModal(LinkIdentityModal, { tree });
+  if (!res) return;
+  toast(res.outcome === "unchanged" ? "Kayıt zaten bu hastaya bağlı." : res.outcome === "replaced" ? "Kaydın hastası değiştirildi." : "Kayıt hastaya bağlandı.", "ok");
+  bump();
 }
 
 // ---------- records opened offline, and their merge into an existing record ----------

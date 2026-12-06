@@ -265,11 +265,20 @@ class PatientIdentity:
         return result
 
     def link(self, project: Any, record: str, keys: IdentityKeys, *, replace: bool = False) -> dict[str, Any]:
+        """Bind a patient to an existing record on the server, then in the local index.
+
+        Raises ``IdentityRegistryError`` as is: ``duplicate_identity`` (the patient has
+        another record) and ``record_has_other_identity`` are answers the caller shows.
+        """
         device = self.device(project)
         try:
             result = self.client(project).link(device.device_id, str(record), keys.sealed, replace=replace)
         except IdentityRegistryError as exc:
-            raise service_error(exc) from exc
+            if exc.code != "device_unknown":
+                raise
+            self._forget_device(project)
+            device = self.device(project)
+            result = self.client(project).link(device.device_id, str(record), keys.sealed, replace=replace)
         self.remember(project, str(record), keys)
         return result
 

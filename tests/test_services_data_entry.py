@@ -176,7 +176,9 @@ def remote(record, field, value, **extra):
     )
 
 
-class DataEntryServiceTests(unittest.TestCase):
+class ServiceFixture(unittest.TestCase):
+    """A demo project with two synced records, a fake REDCap and a fake identity server."""
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.app_home = Path(self.temp.name)
@@ -218,6 +220,8 @@ class DataEntryServiceTests(unittest.TestCase):
                         return item["items"][0]["key"]
         raise AssertionError(f"form {form} not in tree")
 
+
+class DataEntryServiceTests(ServiceFixture):
     def test_lists_records_with_state(self) -> None:
         records = {item["id"]: item for item in self.service.list_records()}
         self.assertEqual(set(records), {"1", "2"})
@@ -398,7 +402,7 @@ class FakeDagClient:
         return dag_context(data_access_group_unique_name)
 
 
-class PatientIdentityTests(DataEntryServiceTests):
+class PatientIdentityTests(ServiceFixture):
     """New records by T.C. kimlik no: local index, identity server, offline provisional records."""
 
     def project(self):
@@ -585,6 +589,77 @@ class PatientIdentityTests(DataEntryServiceTests):
             self.service.create_record(TC_NEW)
         self.assertEqual(caught.exception.code, "device_revoked")
         self.assertEqual(len(self.identity.devices), 1)
+
+
+class LinkIdentityTests(ServiceFixture):
+    """Binding records that exist without a patient identity (the old ones) to their T.C."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.identity.add_record("1")
+        self.identity.add_record("2")
+
+    def test_linking_binds_the_record_on_the_server_and_here(self) -> None:
+        self.assertEqual(self.service.record_tree("1")["identity"], "none")
+        self.assertEqual(self.service.link_identity("1", TC_KNOWN), {"outcome": "attached", "record": "1"})
+        self.assertEqual(self.identity.record_of(TC_KNOWN), "1")
+        self.assertEqual(self.service.record_tree("1")["identity"], "linked")
+        self.assertEqual({item["id"]: item["identity"] for item in self.service.list_records()}["1"], "linked")
+        self.assertEqual([item["id"] for item in self.service.list_records(TC_KNOWN)], ["1"])
+        self.assertEqual(self.service.create_record(TC_KNOWN)["id"], "1", "a new record is not opened for this patient")
+        self.assertEqual(self.service.link_identity("1", TC_KNOWN)["outcome"], "unchanged")
+
+    def test_a_patient_with_another_record_is_not_linked_twice(self) -> None:
+        self.service.link_identity("1", TC_KNOWN)
+        self.assertEqual(self.service.link_identity("2", TC_KNOWN), {"outcome": "duplicate", "record": "1", "accessible": True})
+        self.assertEqual(self.service.record_tree("2")["identity"], "none")
+
+        self.identity.allowed_groups = {None}
+        self.identity.add_patient("55", TC_HIDDEN, group="9")
+        self.assertEqual(self.service.link_identity("2", TC_HIDDEN), {"outcome": "duplicate", "record": "55", "accessible": False})
+
+    def test_a_record_bound_to_another_patient_is_only_rebound_when_asked(self) -> None:
+        self.service.link_identity("1", TC_KNOWN)
+        self.assertEqual(self.service.link_identity("1", TC_NEW), {"outcome": "other_identity", "record": "1"})
+        self.assertEqual(self.identity.record_of(TC_KNOWN), "1")
+
+        self.assertEqual(self.service.link_identity("1", TC_NEW, replace=True), {"outcome": "replaced", "record": "1"})
+        self.assertEqual(self.identity.record_of(TC_NEW), "1")
+        self.assertEqual([item["id"] for item in self.service.list_records(TC_NEW)], ["1"])
+        self.assertEqual(self.service.list_records(TC_KNOWN), [])
+
+    def test_linking_needs_the_server_and_a_real_record(self) -> None:
+        with self.assertRaises(ServiceError) as caught:
+            self.service.link_identity("1", "12345678901")
+        self.assertEqual(caught.exception.code, "bad_tc")
+
+        with self.assertRaises(ServiceError) as caught:
+            self.service.link_identity("404", TC_KNOWN)
+        self.assertEqual(caught.exception.code, "record_not_found")
+
+        self.identity.offline = True
+        with self.assertRaises(ServiceError) as caught:
+            self.service.link_identity("1", TC_KNOWN)
+        self.assertEqual(caught.exception.code, "offline")
+        self.assertEqual(self.service.record_tree("1")["identity"], "none")
+
+    def test_a_provisional_record_already_has_its_patient(self) -> None:
+        self.register_device()
+        self.identity.offline = True
+        provisional = self.service.create_record(TC_NEW)["id"]
+        self.assertEqual(self.service.record_tree(provisional)["identity"], "provisional")
+        with self.assertRaises(ServiceError) as caught:
+            self.service.link_identity(provisional, TC_KNOWN)
+        self.assertEqual(caught.exception.code, "provisional")
+
+    def test_the_number_is_not_stored(self) -> None:
+        self.service.link_identity("1", TC_KNOWN)
+        for path in self.app_home.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(TC_KNOWN.encode(), path.read_bytes(), path.name)
+
+    def register_device(self) -> None:
+        self.service.identity.device(self.service.projects.require_current())
 
 
 class MultiGroupTests(unittest.TestCase):

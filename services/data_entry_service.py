@@ -384,6 +384,7 @@ class DataEntryService:
             {
                 "id": item.record,
                 "provisional": bool(item.provisional),
+                "identity": "provisional" if item.provisional else "linked" if item.identity_hash_count else "none",
                 "mergeReview": item.record in reviews,
                 "label": item.label if item.label and item.label != item.record else "",
                 "dag": item.dag_unique_name,
@@ -610,10 +611,11 @@ class DataEntryService:
         pending = [item for item in self.store.pending_changes(project.project_id) if str(item.get("record")) == str(record_id)]
         failure = self.send_failures().get(str(record_id)) if pending else None
         review = self.merge_review(str(record_id))
-        provisional = next(
-            (item for item in self.store.provisional_records(project.project_id) if str(item["record"]) == str(record_id)),
-            None,
-        )
+        provisional = self._provisional_row(project, str(record_id))
+        if provisional is not None:
+            identity = "provisional"
+        else:
+            identity = "linked" if self.store.record_has_identity(project.project_id, str(record_id)) else "none"
         return {
             "id": str(record_id),
             "dag": self._record_dags.get(str(record_id)),
@@ -621,6 +623,7 @@ class DataEntryService:
             "state": "review" if review else self._record_state(model.conflict, len(pending), failure),
             "sendError": failure,
             "provisional": {"error": provisional.get("last_error")} if provisional else None,
+            "identity": identity,
             "mergeReview": review,
             "pending": len(pending),
             "complete": sum(1 for item in statuses if item["status"] == STATUS_COMPLETE),
@@ -1074,6 +1077,45 @@ class DataEntryService:
                 if dag_id:
                     self._return_to_dag(original_dag)
         return self._resolved_record(project, keys, found)
+
+    def link_identity(self, record_id: str, tc_identity_no: str, *, replace: bool = False) -> dict[str, Any]:
+        """Bind an existing record to its patient's T.C. kimlik no (needs the server).
+
+        Outcomes: ``attached``, ``unchanged`` (already bound to this patient),
+        ``replaced`` (with ``replace``), ``duplicate`` (the patient has another record:
+        ``record``, ``accessible``) and ``other_identity`` (the record is bound to another
+        patient; asking again with ``replace`` rebinds it).
+        """
+        project = self.projects.require_current()
+        record_id = str(record_id)
+        if self._provisional_row(project, record_id) is not None:
+            raise ServiceError(
+                "Bu geçici kaydın hastası zaten belli; gönderdiğinizde sunucuda doğrulanacak.", code="provisional"
+            )
+        keys = self.identity.keys_for(project, tc_identity_no)
+        try:
+            result = self.identity.link(project, record_id, keys, replace=replace)
+        except IdentityRegistryError as exc:
+            if exc.code == "duplicate_identity":
+                return {
+                    "outcome": "duplicate",
+                    "record": str(exc.extra.get("record") or ""),
+                    "accessible": bool(exc.extra.get("accessible")),
+                }
+            if exc.code == "record_has_other_identity":
+                return {"outcome": "other_identity", "record": record_id}
+            if exc.code == "record_not_found":
+                raise ServiceError(
+                    "Bu kayıt REDCap'te bulunamadı. Yeni açıldıysa önce değişikliklerini gönderin.", code="record_not_found"
+                ) from exc
+            raise identity_service_error(exc) from exc
+        return {"outcome": str(result.get("outcome") or "attached"), "record": record_id}
+
+    def _provisional_row(self, project: Any, record_id: str) -> dict[str, Any] | None:
+        return next(
+            (item for item in self.store.provisional_records(project.project_id) if str(item["record"]) == str(record_id)),
+            None,
+        )
 
     def _resolved_record(self, project: Any, keys: IdentityKeys, result: dict[str, Any]) -> dict[str, Any]:
         outcome = str(result.get("outcome") or "")

@@ -535,7 +535,7 @@ button.chip[aria-pressed=true] { background: var(--brand-tint); border-color: va
   .rec-id { min-width: 0; flex: 1; gap: 8px; }
   .rec-id .rid { font-size: 18px; }
   .rec-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
-  .rec-head .badge { display: none; }
+  .rec-head .badge, .rec-head .id-linked { display: none; }
 }
 
 /* Choice cards reuse the radio dot */
@@ -554,3 +554,4 @@ input[type="date"], input[type="datetime-local"] { cursor: pointer; }
 .merge-table td, .merge-table th { padding: 6px 10px; }
 .merge-table .choice { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .merge-review .row-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.rec-head .id-linked { color: var(--ok); }

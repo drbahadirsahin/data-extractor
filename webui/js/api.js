@@ -32,6 +32,7 @@ const desktopApi = {
   send: (ids) => call("send", ids && ids.length ? ids : null),
   sync: (onProgress) => (onProgress ? call("sync", onProgress) : call("sync")),
   createRecord: (tc, dag) => call("createRecord", tc, dag || null),
+  linkIdentity: (id, tc, replace) => call("linkIdentity", id, tc, !!replace),
 
   openClassic: () => call("openClassic"),
 

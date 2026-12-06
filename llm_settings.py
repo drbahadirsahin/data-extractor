@@ -9,6 +9,11 @@ DIRECT_SECRET_KEYS = {"api_key", "gateway_client_token"}
 DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4-flash"
 
 
+def is_ollama_base_url(base_url: str) -> bool:
+    normalized = base_url.strip().rstrip("/")
+    return normalized.endswith(":11434") or normalized in {"http://localhost", "http://127.0.0.1"}
+
+
 def managed_llm_settings_from_config(app_config: dict[str, Any] | None) -> dict[str, Any] | None:
     config = app_config or {}
     llm = config.get("llm", {})

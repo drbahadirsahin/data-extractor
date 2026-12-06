@@ -118,7 +118,6 @@ function Toasts() {
 // Screens that are still only in the classic window while the move goes on.
 const NOT_PORTED = {
   documents: { title: "Belgelerden aktar", text: "Hasta belgelerinden toplu aktarım" },
-  excel: { title: "Excel'den aktar", text: "Excel dosyasından toplu aktarım" },
 };
 
 const openClassic = () => api.openClassic().catch((err) => toast(errorText(err), "danger"));

@@ -26,6 +26,38 @@ const ctxOf = (key) => {
   return { event, ei: +ei, form, fi: +fi };
 };
 
+// ---------- review list (same shapes as services/review.py) ----------
+const maskTc = (s) => (s ? "•••••••" + String(s).slice(-4) : "");
+function reviewPatient(p, source) {
+  return {
+    id: p.id, label: p.label, mode: p.mode, idType: p.idType,
+    identifier: p.idType === "tc" ? maskTc(p.identifier) : p.identifier || "",
+    needsTc: p.mode === "new" && p.idType !== "tc", approved: false, docs: source === "documents" ? (p.docs || []).length : null,
+    fields: p.fields.map((f) => ({
+      field: f.field, form: f.form, value: f.value, status: f.status, conf: f.conf, evidence: f.evidence, source: f.source || null,
+      candidates: f.candidates || null, needsReview: !!f.review || f.status === "uncertain" || f.status === "conflict",
+      reasons: f.review ? ["Belgelerde birden fazla olası değer var ya da yapay zekâ emin değil."] : [], edited: false,
+    })),
+  };
+}
+function reviewPayload() {
+  if (!state.review || !state.review.patients.length) return null;
+  const index = Object.fromEntries(D.allFields().map((f) => [f.name, f]));
+  const defs = {};
+  for (const p of state.review.patients) {
+    for (const f of p.fields) {
+      const d = index[f.field] || { label: f.field, type: "text", form: f.form };
+      defs[f.field] = { label: d.label, form: d.form, formLabel: D.FORMS[d.form]?.label || d.form, type: d.type, choices: d.choices, unit: d.unit };
+    }
+  }
+  return { source: state.review.source, project: state.review.project, busy: false, defs, patients: clone(state.review.patients) };
+}
+function reviewFind(id) {
+  const p = state.review?.patients.find((x) => x.id === id);
+  if (!p) throw new Error("Bu hasta artık inceleme listesinde değil. Sayfayı yenileyin.");
+  return p;
+}
+
 function evaluate(form, values) {
   const visible = {};
   const calc = {};
@@ -106,7 +138,7 @@ export const mockApi = {
     state.dagSelection = projectOf().dags.map((d) => d.id).filter((id) => ids.includes(id));
     return mockApi.session();
   },
-  async setProject(id) { await wait(300); state.project = id; return mockApi.session(); },
+  async setProject(id) { await wait(300); if (state.review && state.review.project !== id) state.review = null; state.project = id; return mockApi.session(); },
   async refreshContext() { await wait(300); return false; },
 
   async records(search) {
@@ -296,38 +328,99 @@ export const mockApi = {
     return (D.AI_SUGGESTIONS[form] || []).filter((s) => fields.includes(s.field));
   },
 
+  // Document scan (prototype only): the results wait in the same review list as Excel's.
   async scan(queue, onProgress) {
-    const out = {};
     for (let i = 0; i < queue.length; i++) {
       for (let d = 0; d < queue[i].docs.length; d++) {
         onProgress && onProgress(i, d, queue.length);
         await wait(550);
       }
-      out[queue[i].id] = clone(D.SCAN_RESULTS[queue[i].id] || D.SCAN_RESULTS.q3);
     }
     onProgress && onProgress(queue.length, 0, queue.length);
-    return out;
+    const patients = queue.map((q) => reviewPatient({ ...q, fields: clone(D.SCAN_RESULTS[q.id] || D.SCAN_RESULTS.q3) }, "documents"));
+    state.review = { source: "documents", project: state.project, patients };
+    return reviewPayload();
   },
 
-  async submit(patients, onProgress) {
-    const done = [];
-    for (let i = 0; i < patients.length; i++) {
-      onProgress && onProgress(i, patients.length);
+  // ---------- Excel import ----------
+  async chooseExcel() { await wait(200); return "/Users/ornek/Masaüstü/" + D.EXCEL_FILE.name; },
+  async excelOpen(path, sheet) {
+    await wait(350);
+    if (sheet === "Notlar") throw new Error("Bu sayfada başlıktan sonra veri satırı yok.");
+    const forms = (name) => D.FORMS[name]?.label || name;
+    return {
+      path, name: path.split("/").pop(), sheets: D.EXCEL_FILE.sheets, sheet: sheet || D.EXCEL_FILE.sheets[0], rows: D.EXCEL_FILE.rows,
+      columns: clone(D.EXCEL_FILE.columns), patientColumn: "Hasta No", labelColumn: null, mappings: clone(D.EXCEL_MAPPING),
+      fields: D.allFields().filter((f) => !["calc", "readonly"].includes(f.type)).map((f) => ({ code: f.name, label: `${f.label} · ${forms(f.form)}`, hint: f.name })),
+      transforms: clone(D.TRANSFORMS),
+    };
+  },
+  async excelImport(path, sheet, patientColumn, mappings, useLlmMapping, useLlmValues, onProgress) {
+    if (!mappings.some((m) => m.field && m.col !== patientColumn) && !useLlmMapping) throw new Error("En az bir sütunu bir REDCap alanıyla eşleştirin.");
+    onProgress && onProgress(0, 0, "mapping");
+    await wait(500);
+    if (useLlmValues) {
+      for (let i = 0; i <= 6; i++) { onProgress && onProgress(i, 6, "normalizing_values"); await wait(180); }
+    }
+    onProgress && onProgress(0, 0, "building_patients");
+    await wait(400);
+    state.review = { source: "excel", project: state.project, patients: D.EXCEL_RESULTS.map((p) => reviewPatient(clone(p), "excel")) };
+    const mapped = mappings.filter((m) => m.field && m.col !== patientColumn).length;
+    return {
+      summary: { patients: D.EXCEL_RESULTS.length, mapped: mapped + (useLlmMapping ? 1 : 0), ignored: useLlmMapping ? 1 : 2, normalized: useLlmValues ? 2 : 0,
+        aiMapped: useLlmMapping ? [{ col: "Gleason", field: "gleason_primer", label: "Gleason birincil" }] : [] },
+      warnings: [],
+      review: reviewPayload(),
+    };
+  },
+
+  // ---------- review of imported patients ----------
+  async reviewState() { await wait(100); return reviewPayload(); },
+  async reviewSetValue(id, field, value) {
+    await wait(150);
+    const p = reviewFind(id);
+    if (p.approved) throw new Error("Onaylanmış hastanın değerleri değiştirilemez; önce onayı kaldırın.");
+    const f = p.fields.find((x) => x.field === field);
+    Object.assign(f, { value, status: hasVal(value) ? "found" : "not_found", conf: hasVal(value) ? 1 : 0, needsReview: false, reasons: [], edited: true, candidates: null });
+    return clone(p);
+  },
+  async reviewApprove(id, approved) { await wait(120); const p = reviewFind(id); p.approved = !!approved; return clone(p); },
+  async reviewApproveAll(approved) { await wait(200); state.review.patients.forEach((p) => (p.approved = !!approved)); return clone(state.review.patients); },
+  async reviewClear() { await wait(100); state.review = null; return true; },
+  async reviewPrepare(onProgress) {
+    const approved = state.review.patients.filter((p) => p.approved);
+    if (!approved.length) throw new Error("Önce gönderilecek hastaları onaylayın.");
+    onProgress && onProgress(0, 0);
+    await wait(500);
+    const issues = [];
+    for (const p of approved) {
+      for (const f of p.fields) {
+        const def = D.allFields().find((x) => x.name === f.field);
+        if (def?.choices && hasVal(f.value) && !Array.isArray(f.value) && !def.choices.some((c) => c.code === String(f.value)))
+          issues.push({ id: p.id, label: p.label, field: f.field, fieldLabel: def.label, value: String(f.value), reason: "Değer, alanın seçeneklerinden biriyle eşleşmedi." });
+      }
+    }
+    return { repaired: 0, warnings: [], issues, needTc: approved.filter((p) => p.needsTc).map((p) => ({ id: p.id, label: p.label })), patients: clone(approved) };
+  },
+  async reviewSubmit(tcs, onProgress) {
+    const approved = state.review.patients.filter((p) => p.approved);
+    const done = [], failed = [];
+    for (let i = 0; i < approved.length; i++) {
+      onProgress && onProgress(i, approved.length);
       await wait(600);
-      const p = patients[i];
-      const label = p.label || (p.mode === "new" ? "Yeni hasta" : p.idType === "record" ? "Kayıt " + p.identifier : "Kayıtlı hasta");
-      done.push(p.mode === "new" ? { label, record: `17-${state.nextId++}`, created: true } : { label, record: p.idType === "record" ? p.identifier : "17-6", created: false });
+      const p = approved[i];
+      if (p.needsTc && !tcValid(tcs[p.id])) { failed.push({ id: p.id, label: p.label, error: "T.C. kimlik numarası gerekli." }); continue; }
+      const known = p.needsTc && state.tcIndex[tcs[p.id]];
+      const record = p.idType === "record" ? p.identifier : known || `17-${state.nextId++}`;
+      done.push({ id: p.id, label: p.label || "Hasta", record, created: p.idType !== "record" && !known });
     }
-    return { done, repaired: 1, warnings: ["PSA değeri “12,6” REDCap için “12.6” olarak gönderildi."] };
+    onProgress && onProgress(approved.length, approved.length);
+    const sent = new Set(done.map((d) => d.id));
+    state.review.patients = state.review.patients.filter((p) => !sent.has(p.id));
+    if (!state.review.patients.length) state.review = null;
+    return { done, failed, warnings: done.length ? ["PSA değeri “12,6” REDCap için “12.6” olarak gönderildi."] : [], review: reviewPayload() };
   },
-
-  async excelImport(onProgress) {
-    for (let i = 0; i <= 10; i++) {
-      onProgress && onProgress(i, 10);
-      await wait(120);
-    }
-    return clone(D.EXCEL_RESULTS);
-  },
+  async reviewExport() { await wait(300); return "/Users/ornek/Belgeler/aktarim_sonuclari.xlsx"; },
 
   // Any 32-character key connects the sample project 31; one starting with 0 is refused.
   async checkConnection(token) {

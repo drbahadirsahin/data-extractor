@@ -19,7 +19,7 @@ from excel_import import (
 from gui.i18n import tr
 from gui.extraction_worker import PendingPatientJob, PatientQueueExtractionWorker
 from gui.view_models import provider_label_for_key
-from llm_settings import DEFAULT_OPENROUTER_MODEL, managed_llm_settings_from_config
+from llm_settings import DEFAULT_OPENROUTER_MODEL, is_ollama_base_url, managed_llm_settings_from_config
 from llm_provider import API_KEY_PROVIDER_NAMES, can_resolve_api_key, merge_llm_settings
 from project_config import ProjectConfig
 from release_profile import show_model_settings
@@ -209,11 +209,6 @@ class PatientExtractionUiBridge(QObject):
         self.page._extraction_thread = None
         self.page._extraction_worker = None
         self.page._extraction_bridge = None
-
-
-def is_ollama_base_url(base_url: str) -> bool:
-    normalized = base_url.strip().rstrip("/")
-    return normalized.endswith(":11434") or normalized in {"http://localhost", "http://127.0.0.1"}
 
 
 def fit_dialog_size_to_available_area(

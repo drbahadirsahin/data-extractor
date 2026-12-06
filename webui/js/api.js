@@ -54,10 +54,24 @@ const desktopApi = {
   openDataFolder: () => call("openDataFolder"),
   openLogFile: () => call("openLogFile"),
 
+  // Excel import, then review and sending of the imported patients.
+  chooseExcel: () => call("chooseExcel"),
+  excelOpen: (path, sheet) => call("excelOpen", path, sheet || null),
+  excelImport: (path, sheet, patientColumn, mappings, useLlmMapping, useLlmValues, onProgress) =>
+    call("excelImport", path, sheet || null, patientColumn, mappings, !!useLlmMapping, !!useLlmValues, onProgress),
+  reviewState: () => call("reviewState"),
+  reviewSetValue: (id, field, value) => call("reviewSetValue", id, field, value),
+  reviewApprove: (id, approved) => call("reviewApprove", id, !!approved),
+  reviewApproveAll: (approved) => call("reviewApproveAll", !!approved),
+  reviewClear: () => call("reviewClear"),
+  reviewPrepare: (onProgress) => call("reviewPrepare", onProgress),
+  reviewSubmit: (tcs, onProgress) => call("reviewSubmit", tcs || {}, onProgress),
+  reviewExport: () => call("reviewExport"),
+
   openClassic: () => call("openClassic"),
 
   // Not moved to the new interface yet; their screens point to the classic window.
-  aiFill: notYet, scan: notYet, submit: notYet, excelImport: notYet, testModel: notYet,
+  aiFill: notYet, scan: notYet, testModel: notYet,
 };
 
 export const api = desktop ? desktopApi : mockApi;

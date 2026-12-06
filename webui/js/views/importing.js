@@ -1,8 +1,8 @@
-import { html, useState } from "../lib.js";
+import { html, useState, useEffect } from "../lib.js";
 import { icon } from "../icons.js";
 import { api, data as D } from "../api.js";
-import { toast, openModal, closeModal, go, bump, set } from "../store.js";
-import { Steps, Seg, DropZone, FileList, Modal, Combo, confirmBox, displayValue, hasVal, tcValid, maskTc, norm, editRules, ruleSummary } from "../ui.js";
+import { S, useStore, toast, openModal, closeModal, go, bump, set } from "../store.js";
+import { Steps, Seg, DropZone, FileList, Modal, Combo, confirmBox, errorText, displayValue, hasVal, tcValid, maskTc, norm, editRules, ruleSummary } from "../ui.js";
 
 const FIELD_INDEX = Object.fromEntries(D.allFields().map((f) => [f.name, f]));
 const fieldLabel = (name) => FIELD_INDEX[name]?.label || name;
@@ -13,13 +13,15 @@ const TOTAL_FIELDS = D.allFields().filter((f) => !["calc", "readonly"].includes(
 function patientName(p) {
   if (p.label) return p.label;
   if (p.mode === "new") return "Yeni hasta";
-  return p.idType === "record" ? "Kayıt " + p.identifier : "Kayıtlı hasta";
+  return p.idType === "record" ? "Kayıt " + p.identifier : "Hasta";
 }
 
+// How the patient will be found in REDCap. T.C. numbers arrive masked already.
 function idLine(p) {
-  if (p.mode === "new") return "Yeni hasta · kayıt gönderimde açılır";
-  if (p.idType === "tc") return `Kayıtlı hasta · T.C. ${maskTc(p.identifier)}`;
-  return `Kayıtlı hasta · Kayıt ${p.identifier}`;
+  if (p.mode === "new") return p.idType === "tc" ? `Yeni hasta · T.C. ${maskTc(p.identifier)}` : "Yeni hasta · kayıt gönderimde açılır";
+  if (p.idType === "record") return `Kayıt ${p.identifier}`;
+  if (p.idType === "tc") return p.mode === "auto" ? `T.C. ${maskTc(p.identifier)} · kaydı varsa güncellenir, yoksa açılır` : `Kayıtlı hasta · T.C. ${maskTc(p.identifier)}`;
+  return "T.C. kimlik numarası gönderimde sorulacak";
 }
 
 // ================= Document import =================
@@ -28,17 +30,18 @@ export function DocumentsView() {
   const [queue, setQueue] = useState(D.SAMPLE_QUEUE);
   const [scope, setScope] = useState({ mode: "custom", fields: new Set(["hasta_dogum_tarihi", "hasta_yasadigi_sehir", ...D.fieldsOf("tani_lab").map((f) => f.name), ...D.fieldsOf("mr").map((f) => f.name), ...D.fieldsOf("biyopsi").map((f) => f.name), "tedavi_tipi", ...D.fieldsOf("onkolojik_izlem").map((f) => f.name), ...D.fieldsOf("fonksiyonel_izlem").map((f) => f.name)]) });
   const [scan, setScan] = useState(null);
-  const [results, setResults] = useState(null);
+  const [review, setReview] = useState(null);
 
   const startScan = async () => {
     setStep(2);
     setScan({ patient: 0, doc: 0, total: queue.length });
     const out = await api.scan(queue, (patient, doc, total) => setScan({ patient, doc, total }));
-    setResults(queue.map((q) => ({ ...q, fields: out[q.id], approved: false })));
+    setReview(out);
     setScan(null);
     setStep(3);
     toast("Tarama tamamlandı. Sonuçları kontrol edip onaylayın.", "ok");
   };
+  const restart = () => { setReview(null); setStep(0); };
 
   const labels = ["Hastalar ve belgeler", "Çıkarılacak bilgiler", "Tarama", "İnceleme ve gönderim"];
   const scopeCount = scope.mode === "all" ? TOTAL_FIELDS : scope.fields.size;
@@ -56,9 +59,11 @@ export function DocumentsView() {
     body = html`<${ScanStep} queue=${queue} scan=${scan} />`;
     bar = html`<span class="ab-status"><span class="spin"></span> Tarama sürüyor. Bu sırada uygulamanın diğer bölümlerini kullanabilirsiniz.</span>
       <button class="btn" onClick=${() => { setScan(null); setStep(1); toast("Tarama durduruldu.", "warn"); }}>Durdur</button>`;
+  } else if (review) {
+    body = html`<${Review} review=${review} setReview=${setReview} />`;
+    bar = html`<${ReviewBar} review=${review} setReview=${setReview} onRestart=${restart} />`;
   } else {
-    body = html`<${Review} patients=${results} setPatients=${setResults} />`;
-    bar = html`<${ReviewBar} patients=${results} setPatients=${setResults} onRestart=${() => { setResults(null); setStep(0); }} />`;
+    body = html`<${AllSent} onRestart=${restart} />`;
   }
 
   return html`<div class="wizard">
@@ -198,37 +203,84 @@ function ScanStep({ queue, scan }) {
 }
 
 // ================= Review (shared by document and Excel imports) =================
-function needs(f) {
-  return f.status === "uncertain" || f.status === "conflict";
-}
+// The patients live in Python; every correction and approval is saved there at once,
+// so leaving the screen loses nothing. `review` is { defs, patients }.
+const needs = (f) => f.needsReview || f.status === "uncertain" || f.status === "conflict";
+const MAX_LIST = 30;
 
-export function Review({ patients, setPatients }) {
-  const [sel, setSel] = useState(patients[0].id);
-  const [tab, setTab] = useState(() => (patients[0].fields.some(needs) ? "review" : "all"));
-  const [open, setOpen] = useState(null);
+export function Review({ review, setReview }) {
+  const patients = review.patients;
+  const defs = review.defs || {};
+  const [sel, setSel] = useState(patients[0]?.id);
   const p = patients.find((x) => x.id === sel) || patients[0];
-  const review = p.fields.filter(needs);
-  const missing = p.fields.filter((f) => f.status === "not_found");
-  const rows = tab === "review" ? review : tab === "missing" ? missing : p.fields;
-  const updatePatient = (patch) => setPatients(patients.map((x) => (x.id === p.id ? { ...x, ...patch } : x)));
-  const updateField = (i, patch) => updatePatient({ fields: p.fields.map((f, j) => (j === i ? { ...f, ...patch } : f)) });
+  const [tab, setTab] = useState(() => (p && p.fields.some(needs) ? "review" : "all"));
+  const [open, setOpen] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const def = (name) => defs[name] || { label: name, type: "text" };
+  const pick = (pt) => { setSel(pt.id); setOpen(null); setTab(pt.fields.some(needs) ? "review" : "all"); };
+  const replace = (pt) => setReview((r) => ({ ...r, patients: r.patients.map((x) => (x.id === pt.id ? pt : x)) }));
 
+  const save = async (field, value) => {
+    setSaving(true);
+    try {
+      replace(await api.reviewSetValue(p.id, field, value));
+      setOpen(null);
+      toast("Değer güncellendi.", "ok");
+    } catch (err) {
+      toast(errorText(err), "danger");
+    }
+    setSaving(false);
+  };
+  const setApproved = async (on) => {
+    try {
+      const pt = await api.reviewApprove(p.id, on);
+      replace(pt);
+      return pt;
+    } catch (err) {
+      toast(errorText(err), "danger");
+      return null;
+    }
+  };
+  const review_ = p.fields.filter(needs);
   const approve = async () => {
-    if (review.length) {
-      const r = await confirmBox({ title: "İnceleme bekleyen alanlar var", body: `${review.length} alan için yapay zekâ emin değil. Bu değerlerle onaylamak istiyor musunuz?`, ok: "Yine de onayla", cancel: "Alanlara dön" });
+    if (review_.length) {
+      const r = await confirmBox({ title: "İnceleme bekleyen alanlar var", body: `${review_.length} alan kontrol bekliyor. Bu değerlerle onaylamak istiyor musunuz?`, ok: "Yine de onayla", cancel: "Alanlara dön" });
       if (r !== "ok") { setTab("review"); return; }
     }
-    updatePatient({ approved: true });
+    if (!(await setApproved(true))) return;
     const next = patients.find((x) => x.id !== p.id && !x.approved);
-    if (next) setSel(next.id);
+    if (next) pick(next);
   };
+  const approveAll = async () => {
+    const waiting = patients.filter((x) => !x.approved && x.fields.some(needs)).length;
+    const r = await confirmBox({
+      title: "Tüm hastalar onaylansın mı?",
+      body: waiting ? `${waiting} hastada kontrol bekleyen alan var. Hepsi bu değerlerle onaylanacak.` : `${patients.length} hastanın hepsi onaylanacak.`,
+      ok: "Hepsini onayla",
+    });
+    if (r !== "ok") return;
+    try {
+      const list = await api.reviewApproveAll(true);
+      setReview((cur) => ({ ...cur, patients: list }));
+    } catch (err) {
+      toast(errorText(err), "danger");
+    }
+  };
+
+  if (!p) return null;
+  const missing = p.fields.filter((f) => f.status === "not_found");
+  const rows = tab === "review" ? review_ : tab === "missing" ? missing : p.fields;
+  const approvedCount = patients.filter((x) => x.approved).length;
 
   return html`<div class="review">
     <aside class="rv-list" aria-label="Hastalar">
-      <h3>Hastalar · ${patients.filter((x) => x.approved).length}/${patients.length} onaylandı</h3>
+      <h3 style="display:flex;align-items:center;gap:8px">
+        <span style="flex:1">Hastalar · ${approvedCount}/${patients.length} onaylandı</span>
+        ${patients.length > 1 && approvedCount < patients.length && html`<button class="btn sm" onClick=${approveAll}>Tümünü onayla</button>`}
+      </h3>
       ${patients.map((pt) => {
         const n = pt.fields.filter(needs).length;
-        return html`<button class=${"rv-pt" + (pt.id === p.id ? " on" : "")} onClick=${() => { setSel(pt.id); setOpen(null); setTab(pt.fields.some(needs) ? "review" : "all"); }}>
+        return html`<button key=${pt.id} class=${"rv-pt" + (pt.id === p.id ? " on" : "")} onClick=${() => pick(pt)}>
           <strong>${patientName(pt)}</strong>
           ${pt.approved ? html`<span class="badge b-ok">${icon("check")} Onaylandı</span>` : n ? html`<span class="badge b-warn">${n} inceleme</span>` : html`<span class="badge b-brand">Hazır</span>`}
           <small>${idLine(pt)}</small>
@@ -238,35 +290,35 @@ export function Review({ patients, setPatients }) {
     <section class="panel">
       <header class="panel-h">
         <div><h2>${patientName(p)}</h2>
-          <p class="sub">${idLine(p)}${p.docs ? ` · ${p.docs.length} belge` : ""} · ${p.fields.filter((f) => f.status !== "not_found").length} alan bulundu</p></div>
+          <p class="sub">${idLine(p)}${p.docs ? ` · ${p.docs} belge` : ""} · ${p.fields.filter((f) => f.status !== "not_found").length} alan dolu</p></div>
         ${p.approved
-          ? html`<button class="btn" onClick=${() => updatePatient({ approved: false })}>Onayı kaldır</button>`
+          ? html`<button class="btn" onClick=${() => setApproved(false)}>Onayı kaldır</button>`
           : html`<button class="btn primary" onClick=${approve}>${icon("check")} Bu hastayı onayla</button>`}
       </header>
       ${p.approved && html`<div class="notice ok" style="margin:14px 20px 0">${icon("check")}<div class="txt">Bu hasta onaylandı. Değer değiştirmek için önce onayı kaldırın.</div></div>`}
       <div class="tabs" role="tablist">
-        <button role="tab" aria-selected=${tab === "review"} onClick=${() => setTab("review")}>İnceleme gerekenler (${review.length})</button>
+        <button role="tab" aria-selected=${tab === "review"} onClick=${() => setTab("review")}>İnceleme gerekenler (${review_.length})</button>
         <button role="tab" aria-selected=${tab === "all"} onClick=${() => setTab("all")}>Tüm alanlar (${p.fields.length})</button>
-        <button role="tab" aria-selected=${tab === "missing"} onClick=${() => setTab("missing")}>Bulunamayanlar (${missing.length})</button>
+        <button role="tab" aria-selected=${tab === "missing"} onClick=${() => setTab("missing")}>Boş olanlar (${missing.length})</button>
       </div>
       <div style="overflow-x:auto">
         <table class="data rv-table">
           <thead><tr><th>Alan</th><th>Değer</th><th>Güven</th><th>Kaynak</th><th></th></tr></thead>
           <tbody>${rows.map((fr) => {
-            const i = p.fields.indexOf(fr);
-            const def = FIELD_INDEX[fr.field] || {};
+            const d = def(fr.field);
             const isOpen = open === fr.field;
             return [
               html`<tr class=${"click" + (needs(fr) ? " need" : "") + (fr.edited ? " edited" : "")} tabindex="0" onClick=${() => setOpen(isOpen ? null : fr.field)} onKeyDown=${(e) => e.key === "Enter" && setOpen(isOpen ? null : fr.field)}>
-                <td><strong>${fieldLabel(fr.field)}</strong><small>${formLabel(fr.form)}</small></td>
-                <td>${hasVal(fr.value) ? html`<span class="rv-val">${displayValue(def, fr.value)}</span>` : html`<span class="rv-val none">bulunamadı</span>`}
-                  ${needs(fr) && html` <span class="badge b-warn">${fr.status === "conflict" ? "Çelişki" : "Emin değil"}</span>`}</td>
-                <td>${fr.conf ? html`<span class=${"conf" + (fr.conf < 0.75 ? " low" : "")}><span class="meter"><i style=${`width:${Math.round(fr.conf * 100)}%`}></i></span>%${Math.round(fr.conf * 100)}</span>` : "—"}</td>
+                <td><strong>${d.label}</strong><small>${d.formLabel || d.form || fr.form}</small></td>
+                <td>${hasVal(fr.value) ? html`<span class="rv-val">${displayValue(d, fr.value)}</span>` : html`<span class="rv-val none">boş</span>`}
+                  ${needs(fr) && html` <span class="badge b-warn">${fr.status === "conflict" ? "Çelişki" : "Kontrol edin"}</span>`}
+                  ${fr.edited && html` <span class="badge">Düzeltildi</span>`}</td>
+                <td>${fr.conf && fr.status !== "not_found" ? html`<span class=${"conf" + (fr.conf < 0.75 ? " low" : "")}><span class="meter"><i style=${`width:${Math.round(fr.conf * 100)}%`}></i></span>%${Math.round(fr.conf * 100)}</span>` : "—"}</td>
                 <td>${fr.evidence ? html`<q>${fr.evidence}</q>` : html`<span class="muted">—</span>`}</td>
                 <td>${icon(isOpen ? "chevDown" : "chevRight")}</td>
               </tr>`,
-              isOpen && html`<tr class="rv-detail"><td colspan="5"><${FieldDetail} fr=${fr} def=${def} locked=${p.approved}
-                onSave=${(value) => { updateField(i, { value, status: hasVal(value) ? "found" : "not_found", edited: true, conf: fr.conf || 1 }); setOpen(null); toast("Değer güncellendi.", "ok"); }} /></td></tr>`,
+              isOpen && html`<tr class="rv-detail"><td colspan="5"><${FieldDetail} key=${p.id + fr.field} fr=${fr} def=${d} locked=${p.approved || saving}
+                onSave=${(value) => save(fr.field, value)} /></td></tr>`,
             ];
           })}</tbody>
         </table>
@@ -276,29 +328,54 @@ export function Review({ patients, setPatients }) {
   </div>`;
 }
 
+function ValueInput({ id, def, value, setValue, locked }) {
+  const choices = def.choices || [];
+  if (def.type === "checkbox") {
+    const list = Array.isArray(value) ? value : hasVal(value) ? String(value).split(",") : [];
+    const toggle = (code, on) => setValue(on ? [...list, code] : list.filter((c) => c !== code));
+    return html`<div class="opts" id=${id}>${choices.map((c) => html`<label class="check"><input type="checkbox" disabled=${locked} checked=${list.includes(c.code)} onChange=${(e) => toggle(c.code, e.target.checked)} /> ${c.label}</label>`)}</div>`;
+  }
+  if (choices.length) {
+    const known = choices.some((c) => c.code === value);
+    return html`<select id=${id} class="input" disabled=${locked} value=${known ? value : ""} onChange=${(e) => setValue(e.target.value)}>
+      <option value="">${hasVal(value) && !known ? `Seçin (dosyadaki değer: ${value})` : "Boş bırak"}</option>${choices.map((c) => html`<option value=${c.code}>${c.label}</option>`)}</select>`;
+  }
+  if (def.type === "textarea") return html`<textarea id=${id} class="input" rows="3" disabled=${locked} value=${value} onInput=${(e) => setValue(e.target.value)}></textarea>`;
+  const isDate = def.type === "date" && (!hasVal(value) || /^\d{4}-\d{2}-\d{2}$/.test(value));
+  return html`<input id=${id} class="input" type=${isDate ? "date" : "text"} inputmode=${def.type === "number" ? "decimal" : undefined} disabled=${locked}
+    value=${Array.isArray(value) ? value.join(", ") : value} onInput=${(e) => setValue(e.target.value)} />`;
+}
+
 function FieldDetail({ fr, def, locked, onSave }) {
   const [value, setValue] = useState(fr.value);
-  const choices = def.choices || [];
+  const same = (a, b) => JSON.stringify(a ?? "") === JSON.stringify(b ?? "");
   return html`<div class="rv-detail-in">
     <div>
-      ${fr.candidates ? html`<div class="fld"><span class="lab">Belgelerde bulunan adaylar</span>
-          <div class="opts">${fr.candidates.map((c) => html`<button type="button" class=${"opt" + (c.value === value ? " on" : "")} disabled=${locked} onClick=${() => setValue(c.value)}>
-            <span class="box"></span><span class="opt-text">${displayValue(def, c.value)}<small>“${c.evidence}”</small></span></button>`)}</div></div>`
-        : html`<div class="fld"><span class="lab">Kanıt</span><span>${fr.evidence ? html`<q>${fr.evidence}</q>` : "Belgelerde bu alana ait bilgi bulunamadı."}</span>
+      ${fr.reasons && fr.reasons.length > 0 && html`<div class="notice warn" style="margin-bottom:12px">${icon("alert")}<div class="txt">${fr.reasons.map((r) => html`<div>${r}</div>`)}</div></div>`}
+      ${fr.candidates ? html`<div class="fld"><span class="lab">Bulunan farklı değerler</span>
+          <div class="opts">${fr.candidates.map((c) => html`<button type="button" class=${"opt" + (same(c.value, value) ? " on" : "")} disabled=${locked} onClick=${() => setValue(c.value)}>
+            <span class="box"></span><span class="opt-text">${displayValue(def, c.value)}<small>${c.evidence ? `“${c.evidence}”` : ""}${c.date ? ` · ${c.date}` : ""}</small></span></button>`)}</div></div>`
+        : html`<div class="fld"><span class="lab">Kaynak</span><span>${fr.evidence ? html`<q>${fr.evidence}</q>` : "Bu alan için değer bulunamadı."}</span>
           ${fr.source && html`<span class="help">${icon("doc")} ${fr.source}</span>`}</div>`}
     </div>
     <div class="fld">
       <label for=${"rv-" + fr.field}>REDCap'e gidecek değer</label>
-      ${choices.length
-        ? html`<select id=${"rv-" + fr.field} class="input" disabled=${locked} value=${value} onChange=${(e) => setValue(e.target.value)}>
-            <option value="">Boş bırak</option>${choices.map((c) => html`<option value=${c.code}>${c.label}</option>`)}</select>`
-        : html`<input id=${"rv-" + fr.field} class="input" type=${def.type === "date" ? "date" : "text"} disabled=${locked} value=${Array.isArray(value) ? value.join(", ") : value} onInput=${(e) => setValue(e.target.value)} />`}
+      <${ValueInput} id=${"rv-" + fr.field} def=${def} value=${value} setValue=${setValue} locked=${locked} />
       <div style="display:flex;gap:8px;margin-top:6px">
         <button class="btn primary sm" disabled=${locked} onClick=${() => onSave(value)}>Bu değeri kullan</button>
-        <button class="btn sm" disabled=${locked} onClick=${() => onSave("")}>Alanı boş bırak</button>
+        <button class="btn sm" disabled=${locked || !hasVal(fr.value)} onClick=${() => onSave(def.type === "checkbox" ? [] : "")}>Alanı boş bırak</button>
       </div>
     </div>
   </div>`;
+}
+
+function IssuesModal({ issues }) {
+  return html`<${Modal} title="Bazı değerler gönderilemeyecek" onClose=${() => closeModal(null)}
+    footer=${html`<button class="btn ghost" onClick=${() => closeModal(null)}>Düzeltmeye dön</button><button class="btn primary" onClick=${() => closeModal("ok")}>Bunlar olmadan gönder</button>`}>
+    <p>Bu değerler REDCap alanının biçimine uymuyor. Devam ederseniz yalnızca bu alanlar boş geçilir, hastanın diğer değerleri gönderilir.</p>
+    <table class="data"><tbody>${issues.slice(0, MAX_LIST).map((it) => html`<tr><td>${it.label}</td><td><strong>${it.fieldLabel}</strong><small style="display:block">${it.reason}</small></td><td><span class="rv-val">${it.value}</span></td></tr>`)}</tbody></table>
+    ${issues.length > MAX_LIST && html`<p class="help">ve ${issues.length - MAX_LIST} değer daha.</p>`}
+  <//>`;
 }
 
 function TcModal({ patients }) {
@@ -306,138 +383,188 @@ function TcModal({ patients }) {
   const ok = patients.every((p) => tcValid(tcs[p.id] || ""));
   return html`<${Modal} title="T.C. kimlik numaraları" onClose=${() => closeModal(null)}
     footer=${html`<button class="btn ghost" onClick=${() => closeModal(null)}>Vazgeç</button><button class="btn primary" disabled=${!ok} onClick=${() => closeModal(tcs)}>Gönderime devam et</button>`}>
-    <p>Yeni hastalar için REDCap'te kayıt açılacak. Mükerrer kaydı önlemek için T.C. kimlik numaralarını girin. Numaralar bu bilgisayarda saklanmaz.</p>
+    <p>Bu hastaların REDCap'te bulunması ya da kaydının açılması için T.C. kimlik numaraları gerekiyor. Numaralar bu bilgisayarda saklanmaz; sunucuya yalnızca geri çevrilemeyen bir anahtarı şifreli gider.</p>
     ${patients.map((p) => {
       const v = tcs[p.id] || "";
       return html`<div class="fld"><label for=${"tc-" + p.id}>${patientName(p)}</label>
-        <input id=${"tc-" + p.id} class="input w-m" inputmode="numeric" maxlength="11" value=${v} onInput=${(e) => setTcs({ ...tcs, [p.id]: e.target.value.replace(/\D/g, "") })} />
+        <input id=${"tc-" + p.id} class="input w-m" inputmode="numeric" autocomplete="off" maxlength="11" value=${v} onInput=${(e) => { const v = e.target.value.replace(/\D/g, ""); setTcs((cur) => ({ ...cur, [p.id]: v })); }} />
         ${v.length === 11 && !tcValid(v) && html`<span class="err">Geçerli bir T.C. kimlik numarası değil.</span>`}</div>`;
     })}
   <//>`;
 }
 
 function ResultModal({ result }) {
-  return html`<${Modal} title="Gönderim tamamlandı" onClose=${() => closeModal(null)}
+  const { done, failed, warnings } = result;
+  return html`<${Modal} title=${failed.length ? "Gönderim tamamlandı, bazı hastalar gönderilemedi" : "Gönderim tamamlandı"} onClose=${() => closeModal(null)}
     footer=${html`<button class="btn" onClick=${() => closeModal("records")}>Kayıtlara git</button><button class="btn primary" onClick=${() => closeModal(null)}>Tamam</button>`}>
-    <div class="notice ok">${icon("check")}<div class="txt"><strong>${result.done.length} hasta REDCap'e gönderildi.</strong></div></div>
-    <table class="data"><tbody>${result.done.map((d) => html`<tr><td>${d.label || "Hasta"}</td><td><span class="rid">${d.record}</span></td><td>${d.created ? html`<span class="badge b-brand">Yeni kayıt açıldı</span>` : html`<span class="badge b-ok">Güncellendi</span>`}</td></tr>`)}</tbody></table>
-    ${result.warnings.length > 0 && html`<div class="fld" style="margin-top:16px"><span class="lab">Bilgi</span>${result.warnings.map((w) => html`<span class="help">${w}</span>`)}</div>`}
+    ${done.length > 0 && html`<div class="notice ok">${icon("check")}<div class="txt"><strong>${done.length} hasta REDCap'e gönderildi.</strong> Kayıt listesinde görmek için eşitleyin.</div></div>
+      <table class="data"><tbody>${done.map((d) => html`<tr><td>${d.label || "Hasta"}</td><td><span class="rid">${d.record}</span></td><td>${d.created ? html`<span class="badge b-brand">Yeni kayıt açıldı</span>` : html`<span class="badge b-ok">Güncellendi</span>`}</td></tr>`)}</tbody></table>`}
+    ${failed.length > 0 && html`<div class="notice danger" style="margin-top:12px">${icon("alert")}<div class="txt"><strong>${failed.length} hasta gönderilemedi.</strong> İnceleme listesinde duruyorlar; sorunu giderip yeniden gönderebilirsiniz.</div></div>
+      <table class="data"><tbody>${failed.map((d) => html`<tr><td>${d.label || "Hasta"}</td><td>${d.error}</td></tr>`)}</tbody></table>`}
+    ${warnings.length > 0 && html`<div class="fld" style="margin-top:16px"><span class="lab">Bilgi</span>${warnings.slice(0, MAX_LIST).map((w) => html`<span class="help">${w}</span>`)}
+      ${warnings.length > MAX_LIST && html`<span class="help">ve ${warnings.length - MAX_LIST} not daha.</span>`}</div>`}
   <//>`;
 }
 
-export function ReviewBar({ patients, setPatients, onRestart }) {
+export function ReviewBar({ review, setReview, onRestart }) {
+  const patients = review.patients;
   const approved = patients.filter((p) => p.approved);
   const [busy, setBusy] = useState(null);
+
   const submit = async () => {
-    const fresh = approved.filter((p) => p.mode === "new");
-    if (fresh.length) {
-      const tcs = await openModal(TcModal, { patients: fresh });
+    setBusy({ stage: "prepare" });
+    let prep;
+    try {
+      prep = await api.reviewPrepare((i, n) => setBusy({ stage: "prepare", i, n }));
+    } catch (err) {
+      setBusy(null);
+      toast(errorText(err), "danger");
+      return;
+    }
+    setBusy(null);
+    setReview((r) => ({ ...r, patients: r.patients.map((x) => prep.patients.find((y) => y.id === x.id) || x) }));
+    if (prep.issues.length && (await openModal(IssuesModal, { issues: prep.issues })) !== "ok") return;
+    let tcs = {};
+    if (prep.needTc.length) {
+      tcs = await openModal(TcModal, { patients: prep.needTc });
       if (!tcs) return;
     }
-    setBusy({ i: 0, n: approved.length });
-    const result = await api.submit(approved, (i, n) => setBusy({ i, n }));
+    setBusy({ stage: "send", i: 0, n: approved.length });
+    let result;
+    try {
+      result = await api.reviewSubmit(tcs, (i, n) => setBusy({ stage: "send", i, n }));
+    } catch (err) {
+      setBusy(null);
+      toast(errorText(err), "danger");
+      return;
+    }
     setBusy(null);
-    setPatients(patients.filter((p) => !p.approved));
+    const notes = [...(prep.repaired ? [`${prep.repaired} değer gönderimden önce REDCap biçimine çevrildi.`] : []), ...prep.warnings, ...result.warnings];
+    setReview(result.review);
     bump();
-    set({ session: await api.session() });
-    const next = await openModal(ResultModal, { result });
+    const next = await openModal(ResultModal, { result: { ...result, warnings: notes } });
     if (next === "records") go("records");
-    else if (patients.length === approved.length) onRestart();
   };
-  return html`<button class="btn ghost" onClick=${async () => (await confirmBox({ title: "Baştan başla", body: "Tarama sonuçları silinecek. Emin misiniz?", ok: "Baştan başla", tone: "danger" })) === "ok" && onRestart()}>${icon("arrowLeft")} Baştan başla</button>
-    <span class="ab-status">${busy ? html`<span class="spin"></span> ${busy.i + 1}/${busy.n} hasta gönderiliyor…` : `${approved.length} / ${patients.length} hasta onaylandı.`}</span>
-    <button class="btn" onClick=${() => toast("Excel dosyası kaydedildi: Belgeler/tarama_sonuclari.xlsx", "ok")}>${icon("download")} Excel olarak kaydet</button>
+  const restart = async () => {
+    const r = await confirmBox({ title: "Baştan başla", body: "Gönderilmemiş sonuçlar ve düzeltmeleriniz silinecek. Emin misiniz?", ok: "Baştan başla", tone: "danger" });
+    if (r !== "ok") return;
+    try {
+      await api.reviewClear();
+      onRestart();
+    } catch (err) {
+      toast(errorText(err), "danger");
+    }
+  };
+  const exportFile = async () => {
+    try {
+      const path = await api.reviewExport();
+      if (path) toast("Sonuçlar Excel dosyasına kaydedildi.", "ok");
+    } catch (err) {
+      toast(errorText(err), "danger");
+    }
+  };
+  const status = !busy
+    ? `${approved.length} / ${patients.length} hasta onaylandı.`
+    : busy.stage === "prepare"
+      ? html`<span class="spin"></span> Değerler REDCap'e uygun mu kontrol ediliyor${busy.n ? ` · ${busy.i}/${busy.n}` : "…"}`
+      : html`<span class="spin"></span> ${Math.min(busy.i + 1, busy.n)}/${busy.n} hasta gönderiliyor…`;
+  return html`<button class="btn ghost" disabled=${!!busy} onClick=${restart}>${icon("arrowLeft")} Baştan başla</button>
+    <span class="ab-status">${status}</span>
+    <button class="btn" disabled=${!!busy} onClick=${exportFile}>${icon("download")} Excel olarak kaydet</button>
     <button class="btn primary" disabled=${!approved.length || !!busy} onClick=${submit}>${icon("send")} Onaylanan ${approved.length} hastayı REDCap'e gönder</button>`;
 }
 
+function AllSent({ onRestart }) {
+  return html`<section class="panel"><div class="empty">${icon("check")}<strong>İnceleme listesinde hasta kalmadı</strong>
+    <span>Gönderilen kayıtları kayıt listesinde görmek için eşitleyin.</span>
+    <div style="display:flex;gap:8px"><button class="btn" onClick=${() => go("records")}>Kayıtlara git</button><button class="btn primary" onClick=${onRestart}>Yeni aktarım</button></div></div></section>`;
+}
+
 // ================= Excel import =================
+// Kept outside the component so leaving the screen keeps the file and the mapping.
+const X = () => S.excel || {};
+const patch = (p) => set({ excel: { ...X(), ...p } });
+const STAGE = {
+  mapping: () => "Sütunlar ve hastalar hazırlanıyor…",
+  normalizing_values: (i, n) => `Uymayan değerler yapay zekâ ile düzeltiliyor${n ? ` · ${i}/${n}` : "…"}`,
+  building_patients: () => "Hasta sonuçları hazırlanıyor…",
+};
+
 export function ExcelView() {
-  const [step, setStep] = useState(0);
-  const [file, setFile] = useState(D.EXCEL_FILE);
-  const [sheet, setSheet] = useState(D.EXCEL_FILE.sheets[0]);
-  const [groupCol, setGroupCol] = useState("Hasta No");
-  const [mapping, setMapping] = useState(D.EXCEL_MAPPING);
-  const [llmUnmatched, setLlmUnmatched] = useState(true);
-  const [llmNormalize, setLlmNormalize] = useState(false);
-  const [busy, setBusy] = useState(null);
-  const [results, setResults] = useState(null);
+  const s = useStore();
+  const x = X();
+  const projectId = s.session?.project?.id;
 
-  const fieldOptions = D.allFields().filter((f) => !["calc", "readonly"].includes(f.type)).map((f) => ({ code: f.name, label: `${f.label} · ${formLabel(f.form)}`, hint: f.name }));
-  const used = mapping.filter((m) => m.field).map((m) => m.field);
-  const dup = used.filter((f, i) => used.indexOf(f) !== i);
-  const mappedCount = mapping.filter((m) => m.field).length;
+  useEffect(() => {
+    if (x.project === projectId) return;
+    patch({ project: projectId, file: null, step: 0, review: null, summary: null, busy: null, llmUnmatched: false, llmNormalize: false });
+    api.reviewState().then((review) => review && review.source === "excel" && patch({ review }), () => {});
+  }, [projectId]);
 
+  const f = x.file;
+  const setReview = (fn) => {
+    const next = typeof fn === "function" ? fn(X().review) : fn;
+    // Everything sent: say so instead of offering the same file again.
+    patch(next ? { review: next } : { review: null, summary: null, file: null, step: 0, done: !!X().review });
+  };
+  const restart = () => patch({ review: null, summary: null, file: null, step: 0, done: false });
+
+  const load = async (path, sheet) => {
+    patch({ reading: true });
+    try {
+      const file = await api.excelOpen(path, sheet);
+      patch({ file, groupCol: file.patientColumn, mapping: file.mappings, step: 0, done: false });
+    } catch (err) {
+      toast(errorText(err), "danger");
+    }
+    patch({ reading: false });
+  };
+  const choose = async () => {
+    try {
+      const path = await api.chooseExcel();
+      if (path) await load(path, null);
+    } catch (err) {
+      toast(errorText(err), "danger");
+    }
+  };
   const runImport = async () => {
-    setBusy({ i: 0, n: 10 });
-    const out = await api.excelImport((i, n) => setBusy({ i, n }));
-    setBusy(null);
-    setResults(out.map((x) => ({ ...x, approved: false })));
-    setStep(2);
+    const cur = X();
+    patch({ busy: { stage: "mapping" } });
+    try {
+      const out = await api.excelImport(cur.file.path, cur.file.sheet, cur.groupCol, cur.mapping, !!cur.llmUnmatched, !!cur.llmNormalize,
+        (i, n, stage) => patch({ busy: { i, n, stage } }));
+      patch({ review: out.review, summary: { ...out.summary, warnings: out.warnings }, busy: null });
+    } catch (err) {
+      patch({ busy: null });
+      toast(errorText(err), "danger");
+    }
   };
 
+  let step = 0;
   let body, bar;
-  if (step === 0) {
-    body = html`<div class="grid2">
-      <section class="panel"><header class="panel-h"><div><h2>Excel dosyası</h2></div></header>
-        <div class="panel-b">
-          ${file ? html`<div class="file-card" style="padding:0 0 16px">
-              <span class="file-icon">${icon("table")}</span>
-              <div style="flex:1"><strong>${file.name}</strong><p class="sub">${file.rows} satır · ${file.columns.length} sütun</p></div>
-              <button class="btn sm" onClick=${() => setFile(null)}>Başka dosya seç</button>
-            </div>`
-            : html`<${DropZone} title="Excel dosyasını buraya sürükleyin" accept=".xlsx,.xls,.csv" hint="XLSX, XLS veya CSV" onFiles=${(l) => l[0] && setFile({ ...D.EXCEL_FILE, name: l[0].name })} />`}
-          ${file && html`<div class="form-grid">
-            <div class="fld"><label for="x-sheet">Sayfa</label><select id="x-sheet" class="input" value=${sheet} onChange=${(e) => setSheet(e.target.value)}>${file.sheets.map((s) => html`<option value=${s}>${s}</option>`)}</select></div>
-            <div class="fld"><label for="x-group">Hangi sütun hastayı belirtiyor?</label><select id="x-group" class="input" value=${groupCol} onChange=${(e) => setGroupCol(e.target.value)}>${file.columns.map((c) => html`<option value=${c.name}>${c.name}</option>`)}</select>
-              <span class="help">Aynı değere sahip satırlar tek hasta sayılır.</span></div>
-          </div>`}
-        </div>
-      </section>
-      <section class="panel"><header class="panel-h"><div><h2>Nasıl çalışır?</h2></div></header>
-        <div class="panel-b"><ol style="margin:0;padding-left:20px;display:grid;gap:10px;color:var(--ink-2)">
-          <li>Sütunlar REDCap alanlarıyla otomatik eşleştirilir; siz kontrol edersiniz.</li>
-          <li>Ad-soyad gibi sütunlardan yalnızca gereken kısım (örn. ilk iki harf) alınabilir.</li>
-          <li>Eşleşmeyen sütunlar için yapay zekâ öneri yapabilir.</li>
-          <li>Sonuçları hasta hasta inceleyip onayladıktan sonra REDCap'e gönderirsiniz.</li>
-        </ol></div>
-      </section>
-    </div>`;
-    bar = html`<span class="ab-status">${file ? `${file.rows} satır okunacak.` : "Bir Excel dosyası seçin."}</span>
-      <button class="btn primary" disabled=${!file} onClick=${() => setStep(1)}>Devam: sütunları eşleştir ${icon("arrowRight")}</button>`;
-  } else if (step === 1) {
-    body = html`<section class="panel">
-      <header class="panel-h"><div><h2>Sütun eşleştirme</h2><p class="sub">${mappedCount} eşleştirme · ${file.columns.length} sütun. Bir sütunu birden çok alana bağlayabilirsiniz.</p></div>
-        <button class="btn sm" onClick=${() => setMapping([...mapping, { col: file.columns[0].name, field: "", tf: "direct" }])}>${icon("plus")} Satır ekle</button></header>
-      <div class="map-row head"><span>Excel sütunu</span><span></span><span>REDCap alanı</span><span>Dönüşüm</span><span></span></div>
-      ${mapping.map((m, i) => {
-        const col = file.columns.find((c) => c.name === m.col);
-        const upd = (patch) => setMapping(mapping.map((x, j) => (j === i ? { ...x, ...patch, auto: false } : x)));
-        return html`<div class=${"map-row" + (m.field ? "" : " unmapped")}>
-          <div class="col">
-            <select class="input" aria-label="Excel sütunu" value=${m.col} onChange=${(e) => upd({ col: e.target.value })}>${file.columns.map((c) => html`<option value=${c.name}>${c.name}</option>`)}</select>
-            <small style="margin-top:4px">Örnek: ${col.samples.filter(Boolean).join(" · ")}</small>
-          </div>
-          ${icon("arrowRight")}
-          <div>
-            <${Combo} value=${m.field} options=${fieldOptions} onChange=${(v) => upd({ field: v })} placeholder=${llmUnmatched ? "Eşleşme yok · yapay zekâ önerecek" : "Eşleşme yok"} />
-            ${m.auto && html`<small class="muted">Otomatik eşleştirildi</small>`}
-            ${m.field && dup.includes(m.field) && html`<span class="err">Bu alan başka satırda da seçili.</span>`}
-          </div>
-          <select class="input" aria-label="Dönüşüm" value=${m.tf} onChange=${(e) => upd({ tf: e.target.value })}>${D.TRANSFORMS.map((t) => html`<option value=${t.code}>${t.label}</option>`)}</select>
-          <button class="icon-btn" aria-label="Satırı kaldır" onClick=${() => setMapping(mapping.filter((_, j) => j !== i))}>${icon("trash")}</button>
-        </div>`;
-      })}
-      <div class="panel-b" style="display:grid;gap:4px">
-        <label class="check"><input type="checkbox" checked=${llmUnmatched} onChange=${(e) => setLlmUnmatched(e.target.checked)} /> Eşleşmeyen sütunlar için yapay zekâdan öneri iste</label>
-        <label class="check"><input type="checkbox" checked=${llmNormalize} onChange=${(e) => setLlmNormalize(e.target.checked)} /> REDCap biçimine uymayan değerleri yapay zekâ ile düzeltmeyi dene</label>
-      </div>
-    </section>`;
-    bar = html`<button class="btn ghost" onClick=${() => setStep(0)}>${icon("arrowLeft")} Geri</button>
-      <span class="ab-status">${busy ? html`<span class="spin"></span> Satırlar okunuyor… %${busy.i * 10}` : dup.length ? html`<span class="err">Aynı REDCap alanı birden fazla satırda seçili.</span>` : `${mappedCount} sütun eşleştirildi.`}</span>
-      <button class="btn primary" disabled=${!!busy || dup.length > 0 || (!mappedCount && !llmUnmatched)} onClick=${runImport}>İçe aktar ve incele ${icon("arrowRight")}</button>`;
+  if (x.review) {
+    step = 2;
+    body = html`${x.summary && html`<${ImportSummary} summary=${x.summary} onClose=${() => patch({ summary: null })} />`}
+      <${Review} key=${x.review.patients[0]?.id} review=${x.review} setReview=${setReview} />`;
+    bar = html`<${ReviewBar} review=${x.review} setReview=${setReview} onRestart=${restart} />`;
+  } else if (x.done) {
+    step = 2;
+    body = html`<${AllSent} onRestart=${restart} />`;
+    bar = html`<span class="ab-status">Onaylanan hastaların hepsi gönderildi.</span>`;
+  } else if (f && x.step === 1) {
+    step = 1;
+    body = html`<${MappingStep} x=${x} />`;
+    const used = (x.mapping || []).filter((m) => m.field && m.col !== x.groupCol).map((m) => m.field);
+    const dup = used.filter((name, i) => used.indexOf(name) !== i);
+    const mapped = used.length;
+    bar = html`<button class="btn ghost" disabled=${!!x.busy} onClick=${() => patch({ step: 0 })}>${icon("arrowLeft")} Geri</button>
+      <span class="ab-status">${x.busy ? html`<span class="spin"></span> ${(STAGE[x.busy.stage] || STAGE.mapping)(x.busy.i, x.busy.n)}`
+        : dup.length ? html`<span class="err">Aynı REDCap alanı birden fazla satırda seçili.</span>` : `${mapped} sütun eşleştirildi.`}</span>
+      <button class="btn primary" disabled=${!!x.busy || dup.length > 0 || (!mapped && !x.llmUnmatched)} onClick=${runImport}>İçe aktar ve incele ${icon("arrowRight")}</button>`;
   } else {
-    body = html`<${Review} patients=${results} setPatients=${setResults} />`;
-    bar = html`<${ReviewBar} patients=${results} setPatients=${setResults} onRestart=${() => { setResults(null); setStep(0); }} />`;
+    body = html`<${FileStep} x=${x} onChoose=${choose} onSheet=${(sheet) => load(f.path, sheet)} />`;
+    bar = html`<span class="ab-status">${x.reading ? html`<span class="spin"></span> Dosya okunuyor…` : f ? `${f.rows} satır okunacak.` : "Bir Excel dosyası seçin."}</span>
+      <button class="btn primary" disabled=${!f || x.reading} onClick=${() => patch({ step: 1 })}>Devam: sütunları eşleştir ${icon("arrowRight")}</button>`;
   }
 
   return html`<div class="wizard">
@@ -449,4 +576,84 @@ export function ExcelView() {
     </div></div>
     <div class="wiz-bar">${bar}</div>
   </div>`;
+}
+
+function FileStep({ x, onChoose, onSheet }) {
+  const f = x.file;
+  return html`<div class="grid2">
+    <section class="panel"><header class="panel-h"><div><h2>Excel dosyası</h2></div></header>
+      <div class="panel-b">
+        ${f ? html`<div class="file-card" style="padding:0 0 16px">
+            <span class="file-icon">${icon("table")}</span>
+            <div style="flex:1"><strong>${f.name}</strong><p class="sub">${f.rows} satır · ${f.columns.length} sütun</p></div>
+            <button class="btn sm" disabled=${x.reading} onClick=${onChoose}>Başka dosya seç</button>
+          </div>
+          <div class="form-grid">
+            ${f.sheets.length > 1 && html`<div class="fld"><label for="x-sheet">Sayfa</label><select id="x-sheet" class="input" disabled=${x.reading} value=${f.sheet} onChange=${(e) => onSheet(e.target.value)}>${f.sheets.map((n) => html`<option value=${n}>${n}</option>`)}</select></div>`}
+            <div class="fld"><label for="x-group">Hangi sütun hastayı belirtiyor?</label><select id="x-group" class="input" value=${x.groupCol} onChange=${(e) => patch({ groupCol: e.target.value })}>${f.columns.map((c) => html`<option value=${c.name}>${c.name}</option>`)}</select>
+              <span class="help">Bu sütunda aynı değere sahip satırlar tek hasta sayılır. Bu sütun bir alana eşleştirilmez.</span></div>
+          </div>`
+          : html`<div class="empty" style="padding:24px 12px">${icon("table")}<strong>Hasta verilerinin olduğu Excel dosyasını seçin</strong>
+              <span>Excel (.xlsx, .xlsm). İlk dolu satır başlık sayılır; her sütun bir bilgi, her satır bir hasta ya da bir hastanın bir kaydıdır.</span>
+              <button class="btn primary" disabled=${x.reading} onClick=${onChoose}>${x.reading ? html`<span class="spin"></span>` : icon("upload")} Dosya seç</button></div>`}
+      </div>
+    </section>
+    <section class="panel"><header class="panel-h"><div><h2>Nasıl çalışır?</h2></div></header>
+      <div class="panel-b"><ol style="margin:0;padding-left:20px;display:grid;gap:10px;color:var(--ink-2)">
+        <li>Sütunlar REDCap alanlarıyla otomatik eşleştirilir; siz kontrol edersiniz.</li>
+        <li>Ad-soyad gibi sütunlardan yalnızca gereken kısım (örn. ilk iki harf) alınabilir.</li>
+        <li>T.C. kimlik numarası sütunu varsa hasta REDCap'te onunla bulunur, yoksa kaydı açılır. Numara REDCap'e yazılmaz.</li>
+        <li>Sonuçları hasta hasta inceleyip onayladıktan sonra REDCap'e gönderirsiniz.</li>
+      </ol></div>
+    </section>
+  </div>`;
+}
+
+function MappingStep({ x }) {
+  const f = x.file;
+  const mapping = x.mapping || [];
+  const used = mapping.filter((m) => m.field && m.col !== x.groupCol).map((m) => m.field);
+  const dup = used.filter((name, i) => used.indexOf(name) !== i);
+  const setMapping = (next) => patch({ mapping: next });
+  const firstOther = f.columns.find((c) => c.name !== x.groupCol)?.name || f.columns[0].name;
+  return html`<section class="panel">
+    <header class="panel-h"><div><h2>Sütun eşleştirme</h2><p class="sub">${used.length} eşleştirme · ${f.columns.length} sütun. Bir sütunu birden çok alana bağlayabilirsiniz; boş bırakılan sütunlar aktarılmaz.</p></div>
+      <button class="btn sm" onClick=${() => setMapping([...mapping, { col: firstOther, field: "", tf: "direct" }])}>${icon("plus")} Satır ekle</button></header>
+    <div class="map-row head"><span>Excel sütunu</span><span></span><span>REDCap alanı</span><span>Dönüşüm</span><span></span></div>
+    ${mapping.map((m, i) => {
+      const col = f.columns.find((c) => c.name === m.col);
+      const upd = (p) => setMapping(mapping.map((y, j) => (j === i ? { ...y, ...p, auto: false } : y)));
+      const isGroup = m.col === x.groupCol;
+      return html`<div class=${"map-row" + (m.field && !isGroup ? "" : " unmapped")}>
+        <div class="col">
+          <select class="input" aria-label="Excel sütunu" value=${m.col} onChange=${(e) => upd({ col: e.target.value })}>${f.columns.map((c) => html`<option value=${c.name}>${c.name}</option>`)}</select>
+          <small style="margin-top:4px">${col && col.samples.length ? `Örnek: ${col.samples.filter(Boolean).join(" · ")}` : "Bu sütun boş"}</small>
+        </div>
+        ${icon("arrowRight")}
+        <div>
+          <${Combo} value=${m.field} options=${f.fields} onChange=${(v) => upd({ field: v })} placeholder=${x.llmUnmatched ? "Eşleşme yok · yapay zekâ önerecek" : "Eşleşme yok · aktarılmaz"} />
+          ${isGroup ? html`<span class="err" style="display:block">Bu sütun hastayı belirtiyor; eşleştirilmez.</span>`
+            : m.auto && html`<small class="muted">Otomatik eşleştirildi</small>`}
+          ${m.field && !isGroup && dup.includes(m.field) && html`<span class="err">Bu alan başka satırda da seçili.</span>`}
+        </div>
+        <select class="input" aria-label="Dönüşüm" value=${m.tf} onChange=${(e) => upd({ tf: e.target.value })}>${f.transforms.map((t) => html`<option value=${t.code}>${t.label}</option>`)}</select>
+        <button class="icon-btn" aria-label="Satırı kaldır" onClick=${() => setMapping(mapping.filter((_, j) => j !== i))}>${icon("trash")}</button>
+      </div>`;
+    })}
+    <div class="panel-b" style="display:grid;gap:4px">
+      <label class="check"><input type="checkbox" checked=${!!x.llmUnmatched} onChange=${(e) => patch({ llmUnmatched: e.target.checked })} /> Eşleşmeyen sütunlar için yapay zekâdan öneri iste</label>
+      <label class="check"><input type="checkbox" checked=${!!x.llmNormalize} onChange=${(e) => patch({ llmNormalize: e.target.checked })} /> REDCap biçimine uymayan değerleri yapay zekâ ile düzeltmeyi dene</label>
+      ${(x.llmUnmatched || x.llmNormalize) && html`<span class="help">Sütun başlıkları ve örnek değerler projenin yapay zekâ modeline gönderilir.</span>`}
+    </div>
+  </section>`;
+}
+
+function ImportSummary({ summary, onClose }) {
+  const ai = summary.aiMapped || [];
+  return html`<div class=${"notice " + (summary.warnings?.length ? "warn" : "ok")} style="margin-bottom:16px">${icon(summary.warnings?.length ? "alert" : "check")}
+    <div class="txt"><strong>${summary.patients} hasta aktarıldı.</strong> ${summary.mapped} sütun eşleşti${summary.ignored ? `, ${summary.ignored} sütun aktarılmadı` : ""}.
+      ${summary.normalized > 0 && html` ${summary.normalized} değer REDCap biçimine çevrildi.`}
+      ${ai.length > 0 && html`<div>Yapay zekânın eşleştirdiği sütunlar: ${ai.map((m) => `${m.col} → ${m.label}`).join(", ")}</div>`}
+      ${(summary.warnings || []).map((w) => html`<div>${w}</div>`)}</div>
+    <button class="icon-btn" aria-label="Kapat" onClick=${onClose}>${icon("x")}</button></div>`;
 }

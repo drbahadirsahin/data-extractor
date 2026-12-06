@@ -17,6 +17,8 @@ from services import app_info
 from services.data_entry_service import DataEntryService
 from services.errors import ServiceError
 from services.projects import ProjectService
+from services.review import ReviewService
+from services.spreadsheet_import import SpreadsheetImportService
 from webshell.bridge import expose
 
 
@@ -40,6 +42,10 @@ class WebApi:
         self.runtime = runtime
         self.projects = projects or ProjectService(runtime)
         self.data = data or DataEntryService(runtime, projects=self.projects)
+        self.review = ReviewService(
+            runtime, projects=self.projects, identity=self.data.identity, redcap_client_factory=self.data.redcap_client_factory
+        )
+        self.spreadsheets = SpreadsheetImportService(runtime, projects=self.projects, data=self.data, review=self.review)
         self._push: Callable[[str, Any], None] = lambda name, payload=None: None
         self._classic_window: Any = None
 
@@ -72,6 +78,7 @@ class WebApi:
     def set_project(self, project_id: str) -> dict[str, Any]:
         self.projects.select_project(str(project_id))
         self.data.invalidate()
+        self.review.clear_if_other_project(str(project_id))
         return self.session()
 
     @expose("setDagSelection")
@@ -98,6 +105,8 @@ class WebApi:
     def remove_project(self, project_id: str) -> dict[str, Any]:
         self.projects.remove_project(str(project_id))
         self.data.invalidate()
+        current = self.projects.current()
+        self.review.clear_if_other_project(current.project_id if current else None)
         return self.session()
 
     @expose("refreshMetadata", kind="job")
@@ -243,6 +252,91 @@ class WebApi:
             return None
         Path(path).write_text(content, encoding="utf-8-sig")
         return path
+
+    # ---------- Excel import ----------
+    @expose("chooseExcel", kind="main")
+    def choose_excel(self) -> str | None:
+        from PySide6.QtWidgets import QApplication, QFileDialog
+
+        start = self.runtime.settings.ui.last_open_directory or ""
+        path, _ = QFileDialog.getOpenFileName(
+            QApplication.activeWindow(), "Hasta verilerinin olduğu Excel dosyası", start, "Excel (*.xlsx *.xlsm);;Tüm dosyalar (*)"
+        )
+        return path or None
+
+    @expose("excelOpen", kind="job")
+    def excel_open(self, path: str, sheet: str | None = None, progress: Any = None, cancelled: Any = None) -> dict[str, Any]:
+        """Columns, sample values and suggested mapping of a workbook sheet."""
+        with user_error("Excel dosyası açılamadı", "excel_open_failed"):
+            return self.spreadsheets.open(str(path or ""), str(sheet) if sheet else None)
+
+    @expose("excelImport", kind="job")
+    def excel_import(
+        self,
+        path: str,
+        sheet: str | None,
+        patient_column: str,
+        mappings: list[dict[str, Any]],
+        use_llm_mapping: bool = False,
+        use_llm_values: bool = False,
+        progress: Any = None,
+        cancelled: Any = None,
+    ) -> dict[str, Any]:
+        with user_error("Excel aktarılamadı", "excel_import_failed"):
+            return self.spreadsheets.run(
+                str(path or ""),
+                str(sheet) if sheet else None,
+                str(patient_column or ""),
+                list(mappings or []),
+                use_llm_mapping=bool(use_llm_mapping),
+                use_llm_values=bool(use_llm_values),
+                progress=progress,
+            )
+
+    # ---------- review of imported patients ----------
+    @expose("reviewState")
+    def review_state(self) -> dict[str, Any] | None:
+        return self.review.payload()
+
+    @expose("reviewSetValue")
+    def review_set_value(self, patient_id: str, field_name: str, value: Any) -> dict[str, Any]:
+        return self.review.set_value(str(patient_id), str(field_name), value)
+
+    @expose("reviewApprove")
+    def review_approve(self, patient_id: str, approved: bool) -> dict[str, Any]:
+        return self.review.set_approved(str(patient_id), bool(approved))
+
+    @expose("reviewApproveAll")
+    def review_approve_all(self, approved: bool) -> list[dict[str, Any]]:
+        return self.review.set_all_approved(bool(approved))
+
+    @expose("reviewClear")
+    def review_clear(self) -> bool:
+        self.review.clear()
+        return True
+
+    @expose("reviewPrepare", kind="job")
+    def review_prepare(self, progress: Any = None, cancelled: Any = None) -> dict[str, Any]:
+        """Fix what can be fixed before sending; report what cannot and who needs a T.C. number."""
+        with user_error("Gönderim hazırlanamadı", "review_prepare_failed"):
+            return self.review.prepare(progress)
+
+    @expose("reviewSubmit", kind="job")
+    def review_submit(self, tcs: dict[str, str] | None = None, progress: Any = None, cancelled: Any = None) -> dict[str, Any]:
+        with user_error("REDCap'e gönderilemedi", "review_submit_failed"):
+            return self.review.submit(dict(tcs or {}), progress=progress, cancelled=cancelled)
+
+    @expose("reviewExport", kind="main")
+    def review_export(self) -> str | None:
+        from PySide6.QtWidgets import QApplication, QFileDialog
+
+        start = str(Path(self.runtime.settings.ui.last_open_directory or "") / "aktarim_sonuclari.xlsx")
+        path, _ = QFileDialog.getSaveFileName(QApplication.activeWindow(), "Sonuçları Excel olarak kaydet", start, "Excel (*.xlsx)")
+        if not path:
+            return None
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        return self.review.export(path)
 
     # ---------- server ----------
     @expose(kind="job")

@@ -12,6 +12,7 @@ from document_parser import load_file
 from typing import Any, Literal, TypeAlias
 from pathlib import Path
 from llm_provider import create_provider, merge_llm_settings
+from tc_guard import strip_tc_numbers
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -139,8 +140,19 @@ def build_field_payload(fields: list[FieldSpec]) -> list[dict[str, Any]]:
     return payload
 
 
+def central_instruction_lines(config: ProjectConfig) -> list[str]:
+    """The REDCap module's general instructions, line by line; they come before the project's own."""
+    lines: list[str] = []
+    for text in (getattr(config, "central_rules", None) or {}).get("instructions") or []:
+        lines += [line.strip() for line in str(text).splitlines() if line.strip()]
+    return lines
+
+
 def build_prompt(config: ProjectConfig, document_text:str, fields: list[FieldSpec]) -> list[dict[str, Any]]:
-    project_instructions = config.prompting.get("instructions", "")
+    own_instructions = config.prompting.get("instructions") or []
+    if isinstance(own_instructions, str):
+        own_instructions = own_instructions.splitlines()
+    project_instructions = central_instruction_lines(config) + list(own_instructions)
     project_instructions_block = "\n".join(f"- {line}" for line in project_instructions)
     payload = build_field_payload(fields)
     target_fields_json = json.dumps(payload, indent=2, ensure_ascii=False)
@@ -628,7 +640,9 @@ def get_response(config: ProjectConfig, data_dictionary: dict[str, Any], documen
             response = run_batch_with_fallback(config, document_text, chunk)
             responses += response.results
 
-    return ExtractionResponse(project_name=config.project_name, results=responses)
+    merged = ExtractionResponse(project_name=config.project_name, results=responses)
+    strip_tc_numbers(merged)
+    return merged
 
 
 def run(config: str, case_text: str, output: str | None = None):

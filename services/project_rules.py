@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from services.central_rules import central_view, project_rules
 from services.errors import ServiceError
 from workspace_flow import WorkspaceBundle, load_workspace_bundle, save_workspace_bundle
 
@@ -191,6 +192,7 @@ class ProjectRulesService:
             ],
             "fields": fields,
             "extras": extras,
+            "central": central_view(project_rules(self.runtime), form_label, field_labels),
         }
 
     # ---------- instructions ----------

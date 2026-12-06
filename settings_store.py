@@ -56,6 +56,8 @@ class RedcapProjectToken:
     # The AI service the module set for the project, without its access key (that is in the
     # secrets file); None when the module has not said (an older module, or no module).
     ai_service: dict[str, Any] | None = None
+    # Central AI instructions the module sets (``coerce_ai_rules``); None when it has not said.
+    ai_rules: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any] | None) -> "RedcapProjectToken | None":
@@ -80,6 +82,7 @@ class RedcapProjectToken:
             api_import=coerce_optional_bool(payload.get("api_import")),
             app_admin=coerce_optional_bool(payload.get("app_admin")),
             ai_service=coerce_ai_service(payload.get("ai_service")),
+            ai_rules=coerce_ai_rules(payload.get("ai_rules")),
         )
 
 
@@ -412,3 +415,62 @@ def coerce_ai_service(value: Any) -> dict[str, Any] | None:
     if not service["base_url"] or not service["model"]:
         return {"configured": False, "source": service["source"]}
     return service
+
+
+AI_RULE_SELECTIONS = ("latest", "earliest", "highest", "lowest", "all", "manual_review")
+AI_RULE_CARDINALITIES = ("single", "multiple", "repeat_entity")
+AI_RULE_MAX_TEXT = 4000
+
+
+def coerce_bounded_int(value: Any, low: int, high: int) -> int | None:
+    number = coerce_optional_positive_int(value)
+    return number if number is not None and low <= number <= high else None
+
+
+def coerce_ai_rule(value: Any, *, field: bool) -> dict[str, Any]:
+    """One central rule for a form or a field, in the project file's words; unknown parts dropped."""
+    if not isinstance(value, dict):
+        return {}
+    rule: dict[str, Any] = {}
+    prompt = str(value.get("prompt_append") or "").strip()
+    if prompt and len(prompt) <= AI_RULE_MAX_TEXT:
+        rule["prompt_append"] = prompt
+    if value.get("selection_rule") in AI_RULE_SELECTIONS:
+        rule["selection_rule"] = value["selection_rule"]
+    if value.get("cardinality") in AI_RULE_CARDINALITIES:
+        rule["cardinality"] = value["cardinality"]
+    if field:
+        max_candidates = coerce_bounded_int(value.get("max_candidates"), 1, 50)
+        if max_candidates is not None:
+            rule["max_candidates"] = max_candidates
+        limit = coerce_bounded_int(value.get("limit_output_length"), 1, 5000)
+        if limit is not None:
+            rule["limit_output_length"] = limit
+        if coerce_optional_bool(value.get("exclude")) is True:
+            rule["exclude"] = True
+    return rule
+
+
+def coerce_ai_rules(value: Any) -> dict[str, Any] | None:
+    """The module's central AI instructions: general lines, and rules by form and by field.
+
+    None when the module has not said (an older module); an empty set when it has none.
+    """
+    if not isinstance(value, dict):
+        return None
+    instructions = []
+    for text in value.get("instructions") or []:
+        text = str(text or "").strip() if isinstance(text, (str, int, float)) else ""
+        if text and len(text) <= AI_RULE_MAX_TEXT:
+            instructions.append(text)
+    rules: dict[str, Any] = {"instructions": instructions, "forms": {}, "fields": {}}
+    for kind in ("forms", "fields"):
+        entries = value.get(kind)
+        if not isinstance(entries, dict):
+            continue  # PHP sends an empty object as [] in some versions
+        for name, rule in entries.items():
+            name = str(name or "").strip()
+            rule = coerce_ai_rule(rule, field=kind == "fields")
+            if name and rule:
+                rules[kind][name] = rule
+    return rules

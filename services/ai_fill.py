@@ -20,6 +20,7 @@ from dictionary_parser import FieldSpec, load_data_dictionary
 from document_parser import SUPPORTED_EXTENSIONS, load_file
 from run_extraction import ExtractionFieldResult, ExtractionResponse, get_response
 from services.ai import NOT_CONFIGURED_TEXT, ai_error_text, resolve_ai
+from services.central_rules import excluded_fields, project_rules, rule_for_page
 from services.data_entry import build_data_entry_ai_config, project_record_id_field
 from services.data_entry_service import field_is_editable
 from services.document_import import MAX_DOCUMENTS_PER_PATIENT, document_error_text
@@ -34,6 +35,7 @@ from submission_service import (
     normalize_redcap_date_value,
     normalize_redcap_numeric_value,
 )
+from tc_guard import TC_REMOVED
 from workspace_extraction import merge_document_responses
 
 MAX_CANDIDATES = 6
@@ -70,15 +72,17 @@ class AiFillService:
         return self.data.section_for(model, str(key))
 
     def _fillable(self, section: Any, bundle: Any) -> list[str]:
-        """Fields of the open form the AI may suggest: editable ones, never the record ID."""
-        record_field = project_record_id_field(bundle, self.runtime.app_config or {})
-        return [field.field_name for field in section.fields if field_is_editable(field) and field.field_name != record_field]
+        """Fields of the open form the AI may suggest: editable ones, never the record ID or a
+        field the module keeps from the AI."""
+        hidden = excluded_fields(project_rules(self.runtime)) | {project_record_id_field(bundle, self.runtime.app_config or {})}
+        return [field.field_name for field in section.fields if field_is_editable(field) and field.field_name not in hidden]
 
     def state(self, record_id: str, key: str) -> dict[str, Any]:
         """Whether AI can be used, and the instructions saved for this form and its fields."""
         section = self._section(record_id, key)
         bundle = self.data.bundle()
         field_rules = bundle.config.field_overrides or {}
+        central = project_rules(self.runtime)
         resolved = resolve_ai(self.runtime)
         return {
             "aiReady": resolved.ready,
@@ -91,6 +95,15 @@ class AiFillService:
                 if rule_to_page(field_rules.get(field.field_name))
             },
             "extensions": sorted(SUPPORTED_EXTENSIONS),
+            "central": {
+                "instructions": list(central.get("instructions") or []),
+                "form": rule_for_page((central.get("forms") or {}).get(section.form_name)),
+                "fields": {
+                    field.field_name: rule_for_page(rule)
+                    for field in section.fields
+                    if (rule := (central.get("fields") or {}).get(field.field_name)) and rule_for_page(rule)
+                },
+            },
         }
 
     def fill(
@@ -179,8 +192,17 @@ class AiFillService:
                     if suggestion is not None:
                         suggestions.append(suggestion)
             suggestions.sort(key=lambda s: chosen.index(s["field"]))
+        tc_removed = [
+            name for name in chosen
+            if any(
+                result.field_name == name and TC_REMOVED in (result.review_reasons or [])
+                for _, response in responses
+                for result in response.results
+            )
+        ]
         return {
             "suggestions": suggestions,
+            "tcRemoved": tc_removed,
             "read": len(responses),
             "total": len(documents),
             "skipped": skipped,

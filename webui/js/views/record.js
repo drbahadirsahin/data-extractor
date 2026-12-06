@@ -699,6 +699,9 @@ function AIDrawer() {
     }
   };
   const shownFormRule = formRule === undefined ? info?.formRule : formRule;
+  const central = { instructions: [], form: null, fields: {}, ...(info?.central || {}) };
+  const hasCentral = central.instructions.length > 0 || !!central.form || Object.keys(central.fields).length > 0;
+  const centralText = (rule) => [rule.prompt_append, ruleSummary({ ...rule, prompt_append: undefined })].filter(Boolean).join(" · ");
   const shownFieldRule = (name) => (name in fieldRules ? fieldRules[name] : info?.fieldRules?.[name]) || null;
   const editField = async () => {
     const fl = fillable.find((x) => x.name === ruleField);
@@ -729,6 +732,7 @@ function AIDrawer() {
     for (const sg of found) map[sg.field] = sg;
     set({ sugg: { ...S.sugg, [key]: map }, ...(found.length ? { drawer: false } : {}) });
     const notes = [];
+    if (out.tcRemoved?.length) notes.push(`yapay zekâ ${out.tcRemoved.length} alana T.C. kimlik numarası yazdı, çıkarıldı`);
     if (out.skipped.length) notes.push(`${out.skipped.length} belge okunamadı (${out.skipped[0]})`);
     if (out.error) notes.push(`tarama durdu: ${out.error}`);
     else if (out.stopped === "cancelled") notes.push(`tarama durduruldu (${out.read} / ${out.total} belge)`);
@@ -775,6 +779,7 @@ function AIDrawer() {
           <summary>Gelişmiş: yapay zekâ talimatları</summary>
           <div class="fld">
             <span class="lab">Bu form için</span>
+            ${central.form && html`<span class="help">${icon("lock")} Merkezi kural: ${centralText(central.form)}</span>`}
             <span class="help">${ruleSummary(shownFormRule) || "Proje varsayılanı kullanılıyor."}</span>
             <button class="btn sm" style="justify-self:start" disabled=${!info || !!info.failed}
               onClick=${async () => { const p = await editRules(f.label + " formu", shownFormRule || {}); if (p) setFormRule(p); }}>${icon("rules")} Form talimatlarını düzenle</button>
@@ -782,12 +787,13 @@ function AIDrawer() {
           <div class="fld">
             <label for="rule-field">Tek bir alan için</label>
             <select id="rule-field" class="input" value=${ruleField} onChange=${(e) => setRuleField(e.target.value)}>
-              <option value="">Alan seçin…</option>${fillable.map((fl) => html`<option value=${fl.name}>${fl.label}${shownFieldRule(fl.name) ? " · talimat var" : ""}</option>`)}
+              <option value="">Alan seçin…</option>${fillable.map((fl) => html`<option value=${fl.name}>${fl.label}${central.fields[fl.name] ? " · merkezi kural" : ""}${shownFieldRule(fl.name) ? " · talimat var" : ""}</option>`)}
             </select>
+            ${ruleField && central.fields[ruleField] && html`<span class="help">${icon("lock")} Merkezi kural: ${centralText(central.fields[ruleField])}</span>`}
             ${ruleField && html`<span class="help">${ruleSummary(shownFieldRule(ruleField)) || "Proje varsayılanı kullanılıyor."}</span>`}
             <button class="btn sm" style="justify-self:start" disabled=${!ruleField || !info || !!info.failed} onClick=${editField}>${icon("rules")} Alan talimatını düzenle</button>
           </div>
-          <p class="help">Burada yaptığınız değişiklikler yalnızca bu tarama için geçerlidir. Kalıcı talimatlar: Ayarlar › Alanlar ve talimatlar.</p>
+          <p class="help">Burada yaptığınız değişiklikler yalnızca bu tarama için geçerlidir. Kalıcı talimatlar: Ayarlar › Alanlar ve talimatlar.${hasCentral ? " REDCap yöneticilerinin merkezi kuralları her zaman uygulanır ve buradan değiştirilemez." : ""}</p>
         </details>
       </section>
     </div>

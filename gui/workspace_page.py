@@ -2575,6 +2575,9 @@ class WorkspacePage:
 
         current_config = build_scoped_project_config(self.bundle, self.selected_form_names, self.selected_field_names)
         current_config.llm = self.effective_llm_settings()
+        from services.central_rules import use_central_rules
+
+        use_central_rules(current_config, self.runtime)
         jobs = [
             PendingPatientJob(
                 queue_label=job.queue_label,

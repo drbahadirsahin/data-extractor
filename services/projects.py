@@ -17,7 +17,7 @@ from redcap_client import RedcapClient, has_redcap_user_context_value, load_redc
 from release_profile import app_version
 from services.errors import ServiceError
 from services.redcap_errors import redcap_error_text
-from settings_store import RedcapProjectToken, coerce_ai_service
+from settings_store import RedcapProjectToken, coerce_ai_rules, coerce_ai_service
 
 NO_DAG_ID = "__none__"
 TOKEN_PATTERN = re.compile(r"[0-9A-Fa-f]{32}")
@@ -78,6 +78,9 @@ def apply_user_context_to_project_token(project: RedcapProjectToken, context: An
     ai = getattr(context, "ai", None)
     if ai is not None:
         store_project_ai_service(project, ai, secrets_store)
+    ai_rules = getattr(context, "ai_rules", None)
+    if ai_rules is not None:
+        project.ai_rules = coerce_ai_rules(ai_rules)
     project.username = getattr(context, "username", None)
     project.data_access_group_id = getattr(context, "data_access_group_id", None)
     project.data_access_group = getattr(context, "data_access_group", None)

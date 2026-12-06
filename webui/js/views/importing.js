@@ -84,7 +84,7 @@ export function DocumentsView() {
     try {
       const out = await scanJob;
       const remaining = list.slice(out.processed);
-      const summary = { scanned: out.scanned, total: out.total, skipped: out.skipped, stopped: out.stopped, error: out.error, remaining: remaining.length };
+      const summary = { scanned: out.scanned, total: out.total, skipped: out.skipped, stopped: out.stopped, error: out.error, remaining: remaining.length, tcRemoved: out.tcRemoved || 0 };
       if (out.review) {
         dpatch({ review: out.review, summary, step: 3, scan: null, queue: remaining });
         toast(out.stopped ? "Tarama tamamlanmadan durdu; taranan hastaları inceleyebilirsiniz." : "Tarama tamamlandı. Sonuçları kontrol edip onaylayın.", out.stopped ? "warn" : "ok");
@@ -160,6 +160,7 @@ function ScanSummary({ summary, onClose }) {
       ${s.error && html`<span> Tarama durdu: ${s.error}</span>`}
       ${s.stopped === "cancelled" && html`<span> Tarama sizin isteğinizle durduruldu.</span>`}
       ${s.remaining > 0 && html`<span> Taranmayan ${s.remaining} hasta “Hastalar ve belgeler” listesinde bekliyor.</span>`}
+      ${s.tcRemoved > 0 && html`<span> Yapay zekâ ${s.tcRemoved} alana T.C. kimlik numarası yazdı; numaralar çıkarıldı.</span>`}
       ${s.skipped.length > 0 && html`<ul style="margin:6px 0 0 18px">${s.skipped.slice(0, MAX_LIST).map((x) => html`<li>${x.label} · ${x.error}</li>`)}</ul>`}
     </div>
     <button class="icon-btn" aria-label="Kapat" onClick=${onClose}>${icon("x")}</button></div>`;
@@ -264,6 +265,7 @@ function ScopeStep({ info, scope, setScope }) {
         <div><strong>Seçtiğim formlar ve alanlar</strong><span>${scope.fields.length} alan seçili. Daha hızlı ve daha az hatalı.</span></div>
       </button>
     </div>
+    ${(info.centralInstructions?.length > 0 || info.forms.some((f) => f.central || f.fields.some((x) => x.central))) && html`<p class="help" style="margin:10px 2px 0">REDCap yöneticilerinin belirlediği merkezi kurallar her taramada uygulanır (Ayarlar › Alanlar ve talimatlar).</p>`}
     ${scope.mode === "custom" && html`<section class="panel">
       <header class="panel-h"><div><h2>Aranacak alanlar</h2><p class="sub">Seçiminiz bu proje için hatırlanır. Talimatlar Ayarlar > Alanlar ve talimatlar bölümünde de düzenlenebilir.</p></div>
         <label class="search" style="flex:0 1 320px">${icon("search")}<input class="input" type="search" placeholder="Alan ara" aria-label="Alan ara" value=${q} onInput=${(e) => setQ(e.target.value)} /></label>
@@ -277,6 +279,7 @@ function ScopeStep({ info, scope, setScope }) {
                 onChange=${(e) => setFields(form.fields.map((f) => f.name), e.target.checked)} style="width:20px;height:20px;accent-color:var(--brand)" />
               <button class="name" onClick=${() => { setActive(form.name); setQ(""); }}>${form.label}</button>
               <small class="num">${n}/${all}</small>
+              ${form.central && html`<span class="badge b-info" title=${"Merkezi kural: " + ruleSummary(form.central)}>${icon("lock")} merkezi</span>`}
               ${form.rule && html`<span class="badge b-brand" title=${ruleSummary(form.rule)}>talimat</span>`}
             </div>`;
           })}
@@ -290,6 +293,7 @@ function ScopeStep({ info, scope, setScope }) {
             <input type="checkbox" id=${"sc-" + f.name} checked=${chosen.has(f.name)} onChange=${(e) => setFields([f.name], e.target.checked)} style="width:20px;height:20px;accent-color:var(--brand)" />
             <label for=${"sc-" + f.name} style="flex:1">${f.label}${q && html` <small>· ${f.formLabel}</small>`}<small style="display:block;font-family:var(--mono)">${f.name}</small></label>
             ${f.extra && html`<span class="badge">ek alan</span>`}
+            ${f.central && html`<span class="badge b-info" title=${"Merkezi kural: " + ruleSummary(f.central)}>${icon("lock")} merkezi</span>`}
             ${f.rule && html`<span class="badge b-brand" title=${ruleSummary(f.rule)}>talimat</span>`}
             <button class="icon-btn" title="Bu alan için yapay zekâ talimatı" aria-label=${f.label + " için talimat"} onClick=${() => editField(f)}>${icon("rules")}</button>
           </div>`)}

@@ -65,6 +65,8 @@ REVIEW_REASON_TEXT = {
     "invalid_date_format": "Tarih biçimi tanınmadı.",
     "invalid_number_format": "Sayı biçimi tanınmadı.",
     "number_out_of_range": "Alanın sınırları dışında.",
+    "tc_removed": "Yapay zekâ bu alana T.C. kimlik numarası yazdı; numara çıkarıldı.",
+    "multiple_documents_disagree": "Belgeler farklı değerler veriyor.",
 }
 
 TRANSFORM_TEXT = {

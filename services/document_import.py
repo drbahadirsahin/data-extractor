@@ -23,12 +23,14 @@ from identity_crypto import valid_tc_or_none
 from project_config import ProjectConfig
 from run_extraction import ExtractionResponse, get_response
 from services.ai import NOT_CONFIGURED_TEXT, ai_error_text, resolve_ai
+from services.central_rules import excluded_fields, project_rules, rule_for_page, use_central_rules
 from services.data_entry import optional_data_entry_llm_settings
 from services.errors import ServiceError
 from services.project_rules import rule_to_page
 from services.review import TC_FIELD, ReviewService, mask_tcs_in_text
 from services.spreadsheet_import import tc_field_spec
 from submission_service import build_append_field_name_set, build_field_specs_by_name
+from tc_guard import TC_REMOVED
 from workspace_extraction import PatientExtractionResult, merge_document_responses
 from workspace_flow import WorkspaceBundle, load_workspace_bundle, save_workspace_bundle
 
@@ -102,10 +104,11 @@ class DocumentImportService:
         return extras
 
     def _choosable(self, bundle: WorkspaceBundle) -> dict[str, list[str]]:
-        """Field names the scan can look for, by form."""
-        by_form = {form: [spec.field_name for spec in specs if spec.field_name != TC_FIELD] for form, specs in bundle.grouped_fields.items()}
+        """Field names the scan can look for, by form (not those the module keeps from the AI)."""
+        hidden = excluded_fields(project_rules(self.runtime, self.projects.current())) | {TC_FIELD}
+        by_form = {form: [spec.field_name for spec in specs if spec.field_name not in hidden] for form, specs in bundle.grouped_fields.items()}
         for name, form, _ in self._extras(bundle):
-            if form in by_form and name not in by_form[form]:
+            if form in by_form and name not in by_form[form] and name not in hidden:
                 by_form[form].append(name)
         return by_form
 
@@ -115,21 +118,36 @@ class DocumentImportService:
         labels = bundle.config.form_labels or {}
         extras = {name: label for name, _, label in self._extras(bundle)}
         field_rules = bundle.config.field_overrides or {}
+        central = project_rules(self.runtime, self.projects.current())
+        hidden = excluded_fields(central) | {TC_FIELD}
+
+        def central_rule(kind: str, name: str) -> dict[str, Any] | None:
+            return rule_for_page((central.get(kind) or {}).get(name))
+
         forms = []
         for form_name in bundle.form_names:
             fields = []
             for spec in bundle.grouped_fields.get(form_name, []):
-                if spec.field_name == TC_FIELD:
+                if spec.field_name in hidden:
                     continue
-                fields.append({"name": spec.field_name, "label": (spec.field_label or spec.field_name).strip(), "rule": rule_to_page(field_rules.get(spec.field_name)), "extra": False})
+                fields.append(
+                    {
+                        "name": spec.field_name,
+                        "label": (spec.field_label or spec.field_name).strip(),
+                        "rule": rule_to_page(field_rules.get(spec.field_name)),
+                        "central": central_rule("fields", spec.field_name),
+                        "extra": False,
+                    }
+                )
             for name, form, label in self._extras(bundle):
-                if form == form_name:
-                    fields.append({"name": name, "label": label, "rule": rule_to_page(field_rules.get(name)), "extra": True})
+                if form == form_name and name not in hidden:
+                    fields.append({"name": name, "label": label, "rule": rule_to_page(field_rules.get(name)), "central": central_rule("fields", name), "extra": True})
             forms.append(
                 {
                     "name": form_name,
                     "label": str(labels.get(form_name) or form_name).strip() or form_name,
                     "rule": rule_to_page((bundle.config.form_overrides or {}).get(form_name)),
+                    "central": central_rule("forms", form_name),
                     "fields": fields,
                 }
             )
@@ -142,6 +160,7 @@ class DocumentImportService:
             "aiMessage": None if resolved.ready else NOT_CONFIGURED_TEXT,
             "pendingReview": {"source": pending["source"], "patients": len(pending["patients"])} if pending else None,
             "extensions": sorted(SUPPORTED_EXTENSIONS),
+            "centralInstructions": list(central.get("instructions") or []),
         }
 
     def _selection(self, bundle: WorkspaceBundle) -> dict[str, Any]:
@@ -255,6 +274,7 @@ class DocumentImportService:
 
         with_tc = any(patient["mode"] == "new" for patient in patients)
         config = self._scoped_config(bundle, everything, fields, with_tc=with_tc, llm=resolved.settings)
+        use_central_rules(config, self.runtime, project)
         dictionary = load_data_dictionary(config)
         specs = build_field_specs_by_name(bundle.grouped_fields, append_fields=config.append_fields, dictionary_legend=bundle.config.dictionary_legend)
         excluded = build_append_field_name_set(bundle.config.append_fields, bundle.config.dictionary_legend) | {TC_FIELD}
@@ -329,8 +349,13 @@ class DocumentImportService:
                 form_event_map=dict(bundle.config.form_event_map or {}),
                 llm_settings=optional_data_entry_llm_settings(self.runtime, bundle),
             )
+        tc_removed = sum(
+            len({result.field_name for _, response in item.document_results for result in response.results if TC_REMOVED in (result.review_reasons or [])})
+            for item in done
+        )
         return {
             "review": review,
+            "tcRemoved": tc_removed,
             "scanned": len(done),
             "processed": processed,
             "total": len(patients),

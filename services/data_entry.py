@@ -18,6 +18,7 @@ from gui.i18n import tr
 from llm_provider import merge_llm_settings
 from release_profile import show_model_settings
 from services.ai import NOT_CONFIGURED_TEXT, resolve_ai
+from services.central_rules import use_central_rules
 from services.errors import ServiceError
 from settings_store import RedcapProjectToken
 from workspace_flow import WorkspaceBundle
@@ -466,7 +467,7 @@ def build_data_entry_ai_config(
         form_override=form_override,
         field_overrides=field_overrides,
     )
-    return scoped_config
+    return use_central_rules(scoped_config, runtime)
 
 
 def effective_data_entry_llm_settings(runtime: Any, bundle: WorkspaceBundle) -> dict[str, Any]:

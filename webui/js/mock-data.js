@@ -455,6 +455,16 @@ export const RULES = {
   fields: { total_psa: { selection_rule: "latest", max_candidates: 3 }, mr_pirads: { selection_rule: "highest" } },
 };
 
+// Central rules set by REDCap administrators in the module (same shape as settings_store.coerce_ai_rules).
+export const CENTRAL_RULES = {
+  instructions: ["Hiçbir alana T.C. kimlik numarası, telefon numarası ya da açık adres yazma."],
+  forms: { tani_lab: { prompt_append: "Yalnızca laboratuvar raporundaki değerleri kullan.", selection_rule: "latest" } },
+  fields: {
+    hasta_no: { prompt_append: "Bu alan hastane protokol numarasıdır; T.C. kimlik numarası döndürme." },
+    hasta_soyad: { exclude: true },
+  },
+};
+
 export const EXTRA_FIELDS = [
   { form: "hasta_bilgileri", name: "tc_identity", label: "T.C. kimlik numarası (yalnızca eşleştirme için)", type: "text", note: "Yalnızca hastayı mevcut kayıtla eşleştirmek için kullanılır." },
   { form: "tani", name: "aile_oykusu_ozet", label: "Aile öyküsü özeti", type: "textarea", note: "" },

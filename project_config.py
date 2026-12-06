@@ -25,6 +25,9 @@ class ProjectConfig:
     repeating_forms : list[str] | None = None
     repeating_events: list[str] | None = None
     debug_path: str | None = field(default=None, init=False)
+    # The REDCap module's central AI instructions for this run (``services.central_rules``);
+    # applied over the project's own when the dictionary is loaded, never saved to the file.
+    central_rules: dict[str, Any] | None = field(default=None, init=False)
 
     def __post_init__(self):
         self.llm = dict(self.llm)
@@ -38,6 +41,7 @@ class ProjectConfig:
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload.pop("debug_path", None)
+        payload.pop("central_rules", None)
         return payload
 
 def load_project_config(path: str) -> ProjectConfig:

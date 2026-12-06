@@ -562,3 +562,10 @@ input[type="date"], input[type="datetime-local"] { cursor: pointer; }
 .merge-table .choice { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .merge-review .row-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .rec-head .id-linked { color: var(--ok); }
+
+/* Central rules from the REDCap module (read only) */
+.panel-b.central { display: grid; gap: 16px; }
+.central .lab { display: block; font-weight: 600; margin-bottom: 6px; }
+.central-text { margin: 6px 0 0; padding: 8px 12px; border-left: 3px solid var(--brand); background: var(--paper-2); border-radius: 4px; white-space: pre-wrap; font-size: 14px; color: var(--ink-2); }
+.central-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.help .ico { width: 13px; height: 13px; vertical-align: -2px; }

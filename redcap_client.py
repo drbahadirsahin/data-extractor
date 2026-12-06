@@ -40,6 +40,7 @@ class RedcapUserContext:
     api_export: bool | None = None
     app_admin: bool | None = None
     ai: dict[str, Any] | None = field(default=None, repr=False)  # the module's AI service, key included
+    ai_rules: dict[str, Any] | None = None  # the module's central AI instructions
 
 
 @dataclass
@@ -773,4 +774,5 @@ def build_user_context(row: dict[str, Any]) -> RedcapUserContext:
         api_export=coerce_optional_bool(row.get("api_export")),
         app_admin=coerce_optional_bool(row.get("app_admin")),
         ai=dict(row["ai"]) if isinstance(row.get("ai"), dict) else None,
+        ai_rules=dict(row["ai_rules"]) if isinstance(row.get("ai_rules"), dict) else None,
     )

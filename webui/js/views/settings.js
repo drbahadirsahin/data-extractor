@@ -362,6 +362,25 @@ function FieldRulePicker({ fields }) {
   <//>`;
 }
 
+// Rules REDCap administrators set in the module: shown here, changed only in REDCap.
+function CentralRules({ central }) {
+  const c = central || { instructions: [], forms: [], fields: [] };
+  const none = !c.instructions.length && !c.forms.length && !c.fields.length;
+  const prompt = (rule) => rule?.prompt_append && html`<p class="central-text">${rule.prompt_append}</p>`;
+  const choices = (rule) => ruleSummary({ ...(rule || {}), prompt_append: undefined });
+  return html`<section class="panel">
+    <header class="panel-h"><div><h2>Merkezi kurallar</h2><p class="sub">REDCap yöneticileri TC Identity Guard modülünde belirler. Her taramada uygulanır ve buradan değiştirilemez; aşağıdaki kendi talimatlarınız bunlara eklenir.</p></div>
+      <span class="badge b-info">${icon("lock")} REDCap</span></header>
+    ${none ? html`<div class="panel-b muted">Bu proje için merkezi kural tanımlanmamış.</div>` : html`<div class="panel-b central">
+      ${c.instructions.length > 0 && html`<div><span class="lab">Genel talimatlar</span>${c.instructions.map((t) => html`<p class="central-text">${t}</p>`)}</div>`}
+      ${c.forms.length > 0 && html`<div><span class="lab">Formlar</span><ul class="central-list">${c.forms.map((f) => html`<li>
+        <strong>${f.label}</strong>${choices(f.rule) && html` <span class="muted">· ${choices(f.rule)}</span>`}${prompt(f.rule)}</li>`)}</ul></div>`}
+      ${c.fields.length > 0 && html`<div><span class="lab">Alanlar</span><ul class="central-list">${c.fields.map((f) => html`<li>
+        <strong>${f.label}</strong>${f.exclude && html` <span class="badge b-warn">Yapay zekâya gönderilmez</span>`}${choices(f.rule) && html` <span class="muted">· ${choices(f.rule)}</span>`}${prompt(f.rule)}</li>`)}</ul></div>`}
+    </div>`}
+  </section>`;
+}
+
 function RuleSettings() {
   const ses = useStore().session;
   const [st, setSt] = useState(null);
@@ -395,6 +414,7 @@ function RuleSettings() {
     if (answer === "ok") apply(() => api.removeExtraField(x.name), "Ek alan silindi.");
   };
   return html`
+    <${CentralRules} central=${st.central} />
     <section class="panel">
       <header class="panel-h"><div><h2>Yapay zekâ talimatları</h2><p class="sub">Belgelerden doldururken hangi değerin seçileceğini form ya da alan bazında yönlendirin. Talimatlar bu bilgisayardaki proje dosyasında tutulur.</p></div></header>
       <table class="data"><thead><tr><th>Form</th><th>Talimat</th><th></th></tr></thead><tbody>

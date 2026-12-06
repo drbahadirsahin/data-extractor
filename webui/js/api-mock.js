@@ -58,6 +58,8 @@ const cleanRule = (r) => {
   for (const [k, v] of Object.entries(r || {})) if (v !== "" && v != null) out[k] = typeof v === "string" ? v.trim() : v;
   return Object.keys(out).length ? out : null;
 };
+const centralRule = (r) => cleanRule(Object.fromEntries(Object.entries(r || {}).filter(([k]) => k !== "exclude")));
+const centralHidden = () => new Set(Object.entries(D.CENTRAL_RULES.fields).filter(([, r]) => r.exclude).map(([n]) => n));
 function rulesState() {
   const fields = [];
   for (const [form, def] of Object.entries(D.FORMS)) {
@@ -72,6 +74,11 @@ function rulesState() {
     fieldRules: Object.entries(D.RULES.fields).filter(([, r]) => cleanRule(r)).map(([name, r]) => ({ name, label: labelOf[name] || name, rule: cleanRule(r) })),
     fields,
     extras: D.EXTRA_FIELDS.map((f) => ({ name: f.name, form: f.form, type: f.type, label: f.label, note: f.note || "", choices: f.choices || [] })),
+    central: {
+      instructions: [...D.CENTRAL_RULES.instructions],
+      forms: Object.entries(D.CENTRAL_RULES.forms).map(([name, r]) => ({ name, label: D.FORMS[name]?.label || name, rule: centralRule(r) })),
+      fields: Object.entries(D.CENTRAL_RULES.fields).map(([name, r]) => ({ name, label: labelOf[name] || name, exclude: !!r.exclude, rule: centralRule(r) })),
+    },
   };
 }
 const inView = (r) => !projectOf().dags.length || state.dagSelection.includes(r.dag);
@@ -383,8 +390,12 @@ export const mockApi = {
     const st = aiStatus();
     const fieldRules = {};
     for (const f of D.FORMS[form] ? D.fieldsOf(form) : []) if (cleanRule(D.RULES.fields[f.name])) fieldRules[f.name] = cleanRule(D.RULES.fields[f.name]);
-    const fields = D.FORMS[form] ? D.fieldsOf(form).filter((f) => !["calc", "readonly", "descriptive"].includes(f.type) && f.name !== "record_id").map((f) => f.name) : [];
-    return { aiReady: st.ready, aiMessage: st.ready ? null : st.message, fields, formRule: cleanRule(D.RULES.forms[form]), fieldRules, extensions: [".doc", ".docx", ".jpeg", ".jpg", ".odt", ".pdf", ".png", ".rtf", ".txt"] };
+    const hidden = centralHidden();
+    const fields = D.FORMS[form] ? D.fieldsOf(form).filter((f) => !["calc", "readonly", "descriptive"].includes(f.type) && f.name !== "record_id" && !hidden.has(f.name)).map((f) => f.name) : [];
+    const centralFields = {};
+    for (const name of fields) if (centralRule(D.CENTRAL_RULES.fields[name])) centralFields[name] = centralRule(D.CENTRAL_RULES.fields[name]);
+    return { aiReady: st.ready, aiMessage: st.ready ? null : st.message, fields, formRule: cleanRule(D.RULES.forms[form]), fieldRules, extensions: [".doc", ".docx", ".jpeg", ".jpg", ".odt", ".pdf", ".png", ".rtf", ".txt"],
+      central: { instructions: [...D.CENTRAL_RULES.instructions], form: centralRule(D.CENTRAL_RULES.forms[form]), fields: centralFields } };
   },
   aiFill({ form, paths, fields }, onProgress) {
     let stop = false;
@@ -402,7 +413,7 @@ export const mockApi = {
       onProgress && onProgress(names.length, names.length, "");
       await wait(300);
       const suggestions = read ? (D.AI_SUGGESTIONS[form] || []).filter((s) => fields.includes(s.field)).map((s, i) => ({ ...clone(s), source: names[i % read] })) : [];
-      return { suggestions, read, total: names.length, skipped: [], stopped, error: null };
+      return { suggestions, tcRemoved: read && fields.includes("hasta_no") ? ["hasta_no"] : [], read, total: names.length, skipped: [], stopped, error: null };
     })();
     promise.cancel = () => { stop = true; };
     return promise;
@@ -414,15 +425,16 @@ export const mockApi = {
     const st = aiStatus();
     return {
       forms: Object.entries(D.FORMS).map(([name, def]) => ({
-        name, label: def.label, rule: cleanRule(D.RULES.forms[name]),
-        fields: D.fieldsOf(name).filter((f) => !["calc", "readonly"].includes(f.type))
-          .map((f) => ({ name: f.name, label: f.label, rule: cleanRule(D.RULES.fields[f.name]), extra: false }))
-          .concat(D.EXTRA_FIELDS.filter((x) => x.form === name).map((x) => ({ name: x.name, label: x.label, rule: cleanRule(D.RULES.fields[x.name]), extra: true }))),
+        name, label: def.label, rule: cleanRule(D.RULES.forms[name]), central: centralRule(D.CENTRAL_RULES.forms[name]),
+        fields: D.fieldsOf(name).filter((f) => !["calc", "readonly"].includes(f.type) && !centralHidden().has(f.name))
+          .map((f) => ({ name: f.name, label: f.label, rule: cleanRule(D.RULES.fields[f.name]), central: centralRule(D.CENTRAL_RULES.fields[f.name]), extra: false }))
+          .concat(D.EXTRA_FIELDS.filter((x) => x.form === name).map((x) => ({ name: x.name, label: x.label, rule: cleanRule(D.RULES.fields[x.name]), central: null, extra: true }))),
       })),
       selection: clone(state.docSelection),
       aiReady: st.ready, aiMessage: st.ready ? null : st.message,
       pendingReview: state.review?.patients?.length ? { source: state.review.source, patients: state.review.patients.length } : null,
       extensions: [".doc", ".docx", ".jpeg", ".jpg", ".odt", ".pdf", ".png", ".rtf", ".txt"],
+      centralInstructions: [...D.CENTRAL_RULES.instructions],
     };
   },
   async chooseDocuments() {
@@ -455,7 +467,7 @@ export const mockApi = {
       }
       onProgress && onProgress(queue.length, 0, queue.length);
       if (done.length) state.review = { source: "documents", project: state.project, patients: done };
-      return { review: done.length ? reviewPayload() : null, scanned: done.length, processed, total: queue.length, skipped, stopped, error: null };
+      return { review: done.length ? reviewPayload() : null, tcRemoved: done.length ? 1 : 0, scanned: done.length, processed, total: queue.length, skipped, stopped, error: null };
     })();
     promise.cancel = () => { stop = true; };
     return promise;

@@ -219,6 +219,39 @@ def apply_overrides(config: ProjectConfig, field_specs: list[FieldSpec]) -> list
 
     return overridden_specs
 
+def apply_central_rules(config: ProjectConfig, field_specs: list[FieldSpec]) -> list[FieldSpec]:
+    """The REDCap module's central rules, over the project's own (see ``services.central_rules``).
+
+    A field kept away from the AI is dropped. A central instruction comes before the project's
+    own (form, then field); a central choice replaces the project's.
+    """
+    rules = getattr(config, "central_rules", None) or {}
+    forms = rules.get("forms") or {}
+    fields_ = rules.get("fields") or {}
+    if not forms and not fields_:
+        return field_specs
+    kept = []
+    for spec in field_specs:
+        form_rule = forms.get(spec.form_name) or {}
+        field_rule = fields_.get(spec.field_name) or {}
+        if field_rule.get("exclude"):
+            continue
+        prompts = [form_rule.get("prompt_append"), field_rule.get("prompt_append"), spec.prompt_append]
+        spec.prompt_append = "\n".join(text.strip() for text in prompts if text and text.strip())
+        for key in ("selection_rule", "cardinality", "max_candidates"):
+            value = field_rule.get(key, form_rule.get(key))
+            if value is not None:
+                setattr(spec, key, value)
+        limit = field_rule.get("limit_output_length")
+        if limit is not None:
+            spec.post_processing = [
+                step for step in spec.post_processing or []
+                if not (isinstance(step, (list, tuple)) and step and step[0] == "limit_output_length")
+            ] + [["limit_output_length", limit]]
+        kept.append(spec)
+    return kept
+
+
 def group_fields_by_form(fields_: list[FieldSpec]) -> dict[str, list[FieldSpec]]:
     groups: dict[str, list[FieldSpec]] = {}
     for field_ in fields_:
@@ -257,6 +290,7 @@ def load_data_dictionary(config: ProjectConfig) -> dict[str, list[FieldSpec]]:
     combined_data = apply_repeating_forms(config, combined_data)
 
     combined_data = apply_overrides(config, combined_data)
+    combined_data = apply_central_rules(config, combined_data)
 
     combined_data = get_extractable_fields(combined_data)
     combined_data = filter_hidden_fields(combined_data)

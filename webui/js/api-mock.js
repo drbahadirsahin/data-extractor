@@ -6,7 +6,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const hasVal = (v) => (Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null && String(v).trim() !== "");
 const clone = (x) => JSON.parse(JSON.stringify(x));
 
-const state = { project: "17", dag: "marmara", dagSelection: ["marmara"], lastSync: "Bugün 09:30", nextId: 15 };
+const state = { project: "17", dag: "marmara", dagSelection: ["marmara"], lastSync: "Bugün 09:30", nextId: 15, tcIndex: { "10000000146": "17-6" } };
 const inView = (r) => !projectOf().dags.length || state.dagSelection.includes(r.dag);
 
 const projectOf = () => D.PROJECTS.find((p) => p.id === state.project);
@@ -55,7 +55,9 @@ const summary = (rec) => ({
   id: rec.id, label: rec.birthYear ? `${rec.initials} · ${rec.birthYear}` : "", dag: rec.dag,
   pending: rec.pending || 0, conflict: rec.state === "conflict", state: rec.state, updated: rec.updated,
   sendError: rec.pending ? rec.sendError || null : null,
+  provisional: !!rec.provisional, mergeReview: !!rec.mergeReview,
 });
+const tcValid = (s) => /^[1-9]\d{10}$/.test(s || "");
 
 function dynamicChoices(id, field) {
   if (field.name !== "lezyon_mr") return [];
@@ -86,8 +88,9 @@ export const mockApi = {
   },
   async setProject(id) { await wait(300); state.project = id; return mockApi.session(); },
 
-  async records() {
-    // Records of the data access groups the user picked.
+  async records(search) {
+    // A T.C. number finds its patient wherever the record is; otherwise the chosen groups.
+    if (tcValid(search)) return D.RECORDS.filter((r) => r.id === state.tcIndex[search]).map(summary);
     return D.RECORDS.filter(inView).map(summary);
   },
 
@@ -119,7 +122,12 @@ export const mockApi = {
       return { id: ev.id, label: ev.label, repeating: !!ev.repeating, instances };
     });
     const ctxs = D.contextsOf(id);
-    return { ...rec, ...progress(id), total: ctxs.length, events, repeatOptions };
+    const raw = D.RECORDS.find((r) => r.id === id);
+    return {
+      ...rec, ...progress(id), total: ctxs.length, events, repeatOptions,
+      provisional: raw.provisional ? { error: raw.provisionalError || null } : null,
+      mergeReview: raw.mergeReview || null,
+    };
   },
 
   async form(id, key) {
@@ -158,9 +166,22 @@ export const mockApi = {
     await wait(900);
     let sent = 0;
     const failed = [];
+    const identity = { created: [], merged: [], removed: [], failed: [] };
     for (const rec of D.RECORDS) {
       if (ids && !ids.includes(rec.id)) continue;
-      if (rec.state === "conflict") continue;
+      if (rec.provisional) {
+        // The identity server opens the record; the provisional one takes its name.
+        const id = `17-${state.nextId++}`;
+        identity.created.push({ from: rec.id, record: id });
+        for (const table of [D.VALUES, D.INSTANCES]) {
+          table[id] = table[rec.id];
+          delete table[rec.id];
+        }
+        for (const values of Object.values(D.VALUES[id] || {})) if (values.record_id === rec.id) values.record_id = id;
+        for (const [tc, rid] of Object.entries(state.tcIndex)) if (rid === rec.id) state.tcIndex[tc] = id;
+        Object.assign(rec, { id, provisional: false });
+      }
+      if (rec.state === "conflict" || rec.state === "review") continue;
       if (rec.sendError) {
         failed.push({ record: rec.id, ...rec.sendError });
         continue;
@@ -169,7 +190,16 @@ export const mockApi = {
       rec.pending = 0;
       if (rec.state === "pending") rec.state = "synced";
     }
-    return { sent, skippedConflicts: 0, failed };
+    return { sent, skippedConflicts: 0, failed, identity };
+  },
+
+  async resolveMerge(id, keepServer) {
+    await wait(200);
+    const rec = D.RECORDS.find((r) => r.id === id);
+    const kept = (keepServer || []).length;
+    rec.pending = Math.max((rec.pending || 0) - kept, 0);
+    Object.assign(rec, { mergeReview: null, state: rec.pending ? "pending" : "synced" });
+    return { keptServer: kept };
   },
 
   async sync(onProgress) {
@@ -205,13 +235,20 @@ export const mockApi = {
 
   async createRecord(tc, dag) {
     await wait(700);
-    if (tc === "10000000146") return { created: false, id: "17-6" };
-    const id = `17-${state.nextId++}`;
-    D.RECORDS.unshift({ id, initials: "—", birthYear: "", dag, done: 0, state: "synced", updated: "Şimdi", pending: 0 });
+    // Prototype: 10000000078 is in a group the user cannot see; numbers starting with 2 open offline.
+    if (tc === "10000000078") return { outcome: "inaccessible", id: null, record: "17-412", created: false };
+    if (state.tcIndex[tc]) {
+      const id = state.tcIndex[tc];
+      return { outcome: "existing", id, created: false, provisional: !!D.RECORDS.find((r) => r.id === id)?.provisional };
+    }
+    const offline = tc.startsWith("2");
+    const id = offline ? `G-${Math.random().toString(16).slice(2, 8).toUpperCase()}` : `17-${state.nextId++}`;
+    D.RECORDS.unshift({ id, initials: "—", birthYear: "", dag, done: 0, state: offline ? "pending" : "synced", updated: "Şimdi", pending: 0, provisional: offline });
     if (dag && !state.dagSelection.includes(dag)) state.dagSelection.push(dag);
     D.VALUES[id] = { "basvuru:1:hasta_bilgileri:1": { record_id: id } };
     D.INSTANCES[id] = { izlem: 0, "basvuru/mr_lezyon": 1 };
-    return { id, created: true };
+    state.tcIndex[tc] = id;
+    return offline ? { outcome: "provisional", id, created: true, provisional: true } : { outcome: "created", id, created: true };
   },
 
   async aiFill({ form, fields }, onProgress) {

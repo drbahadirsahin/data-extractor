@@ -4,11 +4,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Protocol
 
 from data_entry_store import DataEntryStore, RedcapDataValue, RemoteRecordManifest
-from data_entry_sync_client import (
-    IdentityHashMapResponse,
-    RecordDataResponse,
-    SyncManifestResponse,
-)
+from data_entry_sync_client import RecordDataResponse, SyncManifestResponse
 
 
 class DataEntrySyncClientProtocol(Protocol):
@@ -25,9 +21,6 @@ class DataEntrySyncClientProtocol(Protocol):
     ) -> RecordDataResponse:
         ...
 
-    def get_identity_hash_map(self, *, since: str | None = None) -> IdentityHashMapResponse:
-        ...
-
 
 @dataclass(frozen=True)
 class DataEntrySyncReport:
@@ -37,8 +30,8 @@ class DataEntrySyncReport:
     conflict_records: list[str] = field(default_factory=list)
     unchanged_records: list[str] = field(default_factory=list)
     values_updated: int = 0
-    identity_hashes_updated: int = 0
     pending_changes: int = 0
+    identity_records: int | None = None
 
     @property
     def has_conflicts(self) -> bool:
@@ -87,10 +80,8 @@ class DataEntrySyncService:
                 self.store.upsert_remote_values(normalized_values)
                 values_updated += len(normalized_values)
 
-        identity_hash_map = self.client.get_identity_hash_map(since=since)
-        self.store.upsert_identity_hashes(identity_hash_map.entries)
-
-        project_id = resolve_project_id(manifest, identity_hash_map, pulled_manifest)
+        # The identity index is not per group; services/identity.py downloads it once per sync.
+        project_id = resolve_project_id(manifest, pulled_manifest)
         if project_id and delta.conflicts:
             self.store.mark_record_conflicts(project_id=project_id, records=delta.conflicts)
         pending_changes = (
@@ -106,9 +97,24 @@ class DataEntrySyncService:
             conflict_records=list(delta.conflicts),
             unchanged_records=list(delta.unchanged),
             values_updated=values_updated,
-            identity_hashes_updated=len(identity_hash_map.entries),
             pending_changes=pending_changes,
         )
+
+    def pull_records(self, records: Iterable[str]) -> int:
+        """Fetch a few named records, e.g. one the identity server just matched.
+
+        Their manifest is left to the next full sync, which then simply pulls them again.
+        """
+        self.store.initialize()
+        wanted = [str(record) for record in records if str(record or "").strip()]
+        if not wanted:
+            return 0
+        record_data = self.client.get_record_data(records=wanted)
+        values = fill_missing_project_ids(
+            record_data.values, fallback_project_id=record_data.project_id, manifest_by_record={}
+        )
+        self.store.upsert_remote_values(values)
+        return len(values)
 
 
 def manifest_items_for_records(
@@ -120,13 +126,10 @@ def manifest_items_for_records(
 
 def resolve_project_id(
     manifest: SyncManifestResponse,
-    identity_hash_map: IdentityHashMapResponse,
     pulled_manifest: list[RemoteRecordManifest],
 ) -> str | None:
     if manifest.project_id:
         return manifest.project_id
-    if identity_hash_map.project_id:
-        return identity_hash_map.project_id
     for item in pulled_manifest or manifest.records:
         if item.project_id:
             return item.project_id

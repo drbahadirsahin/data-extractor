@@ -4,7 +4,7 @@ from pathlib import Path
 
 from data_entry_store import (
     DataEntryStore,
-    IdentityHashEntry,
+    IdentityIndexEntry,
     RedcapDataValue,
     RemoteRecordManifest,
 )
@@ -16,7 +16,7 @@ class DataEntryStoreTests(unittest.TestCase):
             store = DataEntryStore(Path(temp_dir) / "data_entry.sqlite3")
             store.initialize()
 
-            self.assertEqual(store.schema_version(), 2)
+            self.assertEqual(store.schema_version(), 3)
 
             with store.connect() as db:
                 row = db.execute(
@@ -24,25 +24,82 @@ class DataEntryStoreTests(unittest.TestCase):
                 ).fetchone()
             self.assertIsNotNone(row)
 
-    def test_identity_hash_round_trip(self) -> None:
+    def test_identity_index_round_trip_is_per_key(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = DataEntryStore(Path(temp_dir) / "data_entry.sqlite3")
             store.initialize()
 
-            store.upsert_identity_hashes(
-                [
-                    IdentityHashEntry(
-                        project_id="17",
-                        tc_hash="hash-1",
-                        record="1001",
-                        dag_unique_name="marmara",
-                        remote_updated_at="2026-05-24T10:00:00Z",
-                    )
-                ]
+            count = store.replace_identity_index(
+                "17",
+                [IdentityIndexEntry(record="1001", value="v-1"), IdentityIndexEntry(record="1002", value="v-2")],
+                "key-a",
             )
 
-            self.assertEqual(store.lookup_record_by_tc_hash("17", "hash-1"), "1001")
-            self.assertIsNone(store.lookup_record_by_tc_hash("17", "missing"))
+            self.assertEqual(count, 2)
+            self.assertEqual(store.record_for_identity_value("17", "v-1", "key-a"), "1001")
+            self.assertIsNone(store.record_for_identity_value("17", "v-1", "key-b"))
+            self.assertIsNone(store.record_for_identity_value("17", "missing", "key-a"))
+
+            store.replace_identity_index("17", [IdentityIndexEntry(record="1002", value="v-2")], "key-a")
+            self.assertIsNone(store.record_for_identity_value("17", "v-1", "key-a"))
+
+            store.set_identity_value("17", "1003", "v-2", "key-a")
+            self.assertEqual(store.record_for_identity_value("17", "v-2", "key-a"), "1003")
+
+            store.clear_identity_data("key-a")
+            self.assertEqual(store.records_with_identity("17"), set())
+
+    def test_rename_record_moves_a_provisional_record_to_its_redcap_name(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = DataEntryStore(Path(temp_dir) / "data_entry.sqlite3")
+            store.initialize()
+            store.add_provisional_record("17", "G-ABC123", value="v", sealed="s", key_id="k", dag_id="marmara")
+            store.set_record_dag("17", "G-ABC123", "marmara")
+            store.queue_local_change(project_id="17", record="G-ABC123", field_name="record_id", new_value="G-ABC123")
+            store.queue_local_change(project_id="17", record="G-ABC123", field_name="hasta_ad", new_value="AB")
+
+            store.rename_record("17", "G-ABC123", "42", record_id_field="record_id")
+
+            self.assertEqual(store.provisional_records("17"), [])
+            pending = {item["field_name"]: item for item in store.pending_changes("17")}
+            self.assertEqual({item["record"] for item in pending.values()}, {"42"})
+            self.assertEqual(pending["record_id"]["new_value"], "42")
+            self.assertEqual(pending["hasta_ad"]["new_value"], "AB")
+            with store.connect() as db:
+                state = db.execute("SELECT record, dag_unique_name FROM record_sync_state WHERE project_id = '17'").fetchall()
+            self.assertEqual([(row["record"], row["dag_unique_name"]) for row in state], [("42", "marmara")])
+
+    def test_merge_moves_edits_onto_the_existing_record_and_reports_differences(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = DataEntryStore(Path(temp_dir) / "data_entry.sqlite3")
+            store.initialize()
+            store.upsert_remote_values(
+                [
+                    RedcapDataValue(project_id="17", event_id="", record="7", field_name="kilo", value="70"),
+                    RedcapDataValue(project_id="17", event_id="", record="7", field_name="boy", value="170"),
+                ]
+            )
+            store.add_provisional_record("17", "G-1", value="v", sealed="s", key_id="k", dag_id=None)
+            store.queue_local_change(project_id="17", record="G-1", field_name="record_id", new_value="G-1")
+            store.queue_local_change(project_id="17", record="G-1", field_name="kilo", new_value="72")
+            store.queue_local_change(project_id="17", record="G-1", field_name="boy", new_value="170")
+            store.queue_local_change(project_id="17", record="G-1", field_name="tani", new_value="DM")
+
+            differences = store.merge_record_into("17", "G-1", "7", skip_fields=["record_id"])
+
+            self.assertEqual([(d["field_name"], d["server"], d["local"]) for d in differences], [("kilo", "70", "72")])
+            pending = {item["field_name"]: item for item in store.pending_changes("17")}
+            self.assertEqual(set(pending), {"kilo", "tani"})
+            self.assertEqual({item["record"] for item in pending.values()}, {"7"})
+            self.assertEqual(pending["kilo"]["old_value"], "70")
+            self.assertEqual(store.provisional_records("17"), [])
+
+            undone = store.discard_field_changes("17", "7", [("", "kilo", "", "")])
+            self.assertEqual(undone, 1)
+            self.assertEqual({item["field_name"] for item in store.pending_changes("17")}, {"tani"})
+            with store.connect() as db:
+                kilo = db.execute("SELECT value FROM redcap_data_values WHERE record = '7' AND field_name = 'kilo'").fetchone()
+            self.assertEqual(kilo["value"], "70")
 
     def test_redcap_data_values_are_available_through_redcap_data_view(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

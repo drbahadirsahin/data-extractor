@@ -9,7 +9,7 @@ from data_entry_browser import (
 )
 from data_entry_store import (
     DataEntryStore,
-    IdentityHashEntry,
+    IdentityIndexEntry,
     RedcapDataValue,
     RemoteRecordManifest,
 )
@@ -42,16 +42,7 @@ class DataEntryRecordBrowserTests(unittest.TestCase):
                     ),
                 ]
             )
-            store.upsert_identity_hashes(
-                [
-                    IdentityHashEntry(
-                        project_id="17",
-                        tc_hash="hash-1",
-                        record="1",
-                        dag_unique_name="marmara",
-                    )
-                ]
-            )
+            store.replace_identity_index("17", [IdentityIndexEntry(record="1", value="v-1")], "key")
             store.queue_local_change(
                 project_id="17",
                 record="1",
@@ -74,7 +65,7 @@ class DataEntryRecordBrowserTests(unittest.TestCase):
             self.assertEqual(records[0].identity_hash_count, 1)
             self.assertEqual(records[0].pending_change_count, 1)
 
-    def test_list_records_searches_values_hashes_and_record_ids(self) -> None:
+    def test_list_records_searches_values_record_ids_and_identity_values(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = DataEntryStore(Path(temp_dir) / "data_entry.sqlite3")
             store.initialize()
@@ -96,14 +87,17 @@ class DataEntryRecordBrowserTests(unittest.TestCase):
                     ),
                 ]
             )
-            store.upsert_identity_hashes(
-                [IdentityHashEntry(project_id="17", tc_hash="tc-hash-beta", record="beta")]
-            )
+            store.replace_identity_index("17", [IdentityIndexEntry(record="beta", value="value-beta")], "key")
+            store.add_provisional_record("17", "G-1", value="value-new", sealed="s", key_id="key", dag_id=None)
             browser = DataEntryRecordBrowser(store)
 
             self.assertEqual([item.record for item in browser.list_records("17", search="Ayse")], ["alpha"])
-            self.assertEqual([item.record for item in browser.list_records("17", search="hash-beta")], ["beta"])
             self.assertEqual([item.record for item in browser.list_records("17", search="alp")], ["alpha"])
+            # Index values are found only as such, never by a text search.
+            self.assertEqual([item.record for item in browser.list_records("17", search="value-beta")], [])
+            self.assertEqual([item.record for item in browser.list_records("17", identity_value="value-beta")], ["beta"])
+            found = browser.list_records("17", identity_value="value-new")
+            self.assertEqual([(item.record, item.provisional) for item in found], [("G-1", True)])
 
     def test_get_record_detail_groups_metadata_fields_and_keeps_empty_fields(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -128,9 +122,7 @@ class DataEntryRecordBrowserTests(unittest.TestCase):
                     ),
                 ]
             )
-            store.upsert_identity_hashes(
-                [IdentityHashEntry(project_id="17", tc_hash="hash-1", record="1")]
-            )
+            store.replace_identity_index("17", [IdentityIndexEntry(record="1", value="v-1")], "key")
             detail = DataEntryRecordBrowser(store).get_record_detail(
                 "17",
                 "1",
@@ -151,7 +143,7 @@ class DataEntryRecordBrowserTests(unittest.TestCase):
             )
 
             self.assertEqual(detail.record, "1")
-            self.assertEqual(detail.identity_hashes, ["hash-1"])
+            self.assertEqual(detail.identity_hashes, ["v-1"])
             self.assertEqual([section.form_name for section in detail.forms], ["hasta_bilgileri", UNKNOWN_FORM_NAME])
             known_values = detail.forms[0].fields
             self.assertEqual([(item.field_name, item.value, item.present) for item in known_values], [

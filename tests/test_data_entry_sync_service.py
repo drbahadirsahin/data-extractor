@@ -4,12 +4,10 @@ from pathlib import Path
 
 from data_entry_store import (
     DataEntryStore,
-    IdentityHashEntry,
     RedcapDataValue,
     RemoteRecordManifest,
 )
 from data_entry_sync_client import (
-    IdentityHashMapResponse,
     RecordDataResponse,
     SyncManifestResponse,
 )
@@ -22,14 +20,11 @@ class FakeSyncClient:
         *,
         manifest: SyncManifestResponse,
         record_data: RecordDataResponse | None = None,
-        identity_hash_map: IdentityHashMapResponse | None = None,
     ) -> None:
         self.manifest = manifest
         self.record_data = record_data or RecordDataResponse(project_id=None, values=[], raw={})
-        self.identity_hash_map = identity_hash_map or IdentityHashMapResponse(project_id=None, entries=[], raw={})
         self.record_data_calls: list[dict[str, object]] = []
         self.manifest_since: str | None = None
-        self.identity_since: str | None = None
 
     def get_sync_manifest(self, *, since: str | None = None) -> SyncManifestResponse:
         self.manifest_since = since
@@ -53,13 +48,9 @@ class FakeSyncClient:
         )
         return self.record_data
 
-    def get_identity_hash_map(self, *, since: str | None = None) -> IdentityHashMapResponse:
-        self.identity_since = since
-        return self.identity_hash_map
-
 
 class DataEntrySyncServiceTests(unittest.TestCase):
-    def test_initial_sync_pulls_records_and_identity_hashes(self) -> None:
+    def test_initial_sync_pulls_records(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = DataEntryStore(Path(temp_dir) / "data_entry.sqlite3")
             client = FakeSyncClient(
@@ -107,14 +98,6 @@ class DataEntrySyncServiceTests(unittest.TestCase):
                     ],
                     raw={},
                 ),
-                identity_hash_map=IdentityHashMapResponse(
-                    project_id="17",
-                    entries=[
-                        IdentityHashEntry(project_id="17", tc_hash="hash-1", record="1"),
-                        IdentityHashEntry(project_id="17", tc_hash="hash-2", record="2"),
-                    ],
-                    raw={},
-                ),
             )
 
             report = DataEntrySyncService(store, client).sync_read_only()
@@ -122,9 +105,7 @@ class DataEntrySyncServiceTests(unittest.TestCase):
             self.assertEqual(report.project_id, "17")
             self.assertEqual(report.pulled_records, ["1", "2"])
             self.assertEqual(report.values_updated, 2)
-            self.assertEqual(report.identity_hashes_updated, 2)
             self.assertEqual(client.record_data_calls[0]["records"], ["1", "2"])
-            self.assertEqual(store.lookup_record_by_tc_hash("17", "hash-2"), "2")
             self.assertEqual(len(store.redcap_data_rows("17")), 2)
 
     def test_unchanged_records_do_not_fetch_record_data(self) -> None:
@@ -326,7 +307,6 @@ class DataEntrySyncServiceTests(unittest.TestCase):
             )
 
             self.assertEqual(client.manifest_since, "2026-05-23T00:00:00Z")
-            self.assertEqual(client.identity_since, "2026-05-23T00:00:00Z")
             self.assertEqual(client.record_data_calls[0]["fields"], ["hasta_ad"])
             self.assertEqual(client.record_data_calls[0]["events"], ["event_1_arm_1"])
 
@@ -398,6 +378,25 @@ class DataEntrySyncServiceTests(unittest.TestCase):
             self.assertEqual(len(client.record_data_calls[0]["records"]), 50)
             self.assertEqual(len(client.record_data_calls[1]["records"]), 50)
             self.assertEqual(len(client.record_data_calls[2]["records"]), 25)
+
+    def test_pull_records_fetches_only_the_named_records(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = DataEntryStore(Path(temp_dir) / "data_entry.sqlite3")
+            client = FakeSyncClient(
+                manifest=SyncManifestResponse(project_id="17", dag_unique_name=None, identity_hash_updated_at=None, records=[], raw={}),
+                record_data=RecordDataResponse(
+                    project_id="17",
+                    values=[RedcapDataValue(project_id="", event_id="", record="9", field_name="hasta_ad", value="AB")],
+                    raw={},
+                ),
+            )
+
+            count = DataEntrySyncService(store, client).pull_records(["9", ""])
+
+            self.assertEqual(count, 1)
+            self.assertEqual(client.record_data_calls[0]["records"], ["9"])
+            self.assertEqual(client.manifest_since, None)
+            self.assertEqual([(row["project_id"], row["record"]) for row in store.redcap_data_rows("17")], [("17", "9")])
 
 
 if __name__ == "__main__":

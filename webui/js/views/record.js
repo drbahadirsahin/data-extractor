@@ -72,8 +72,11 @@ export async function saveForm(send) {
       ({ changed } = await api.saveForm(f.record, f.key, f.values));
       if (S.form && S.form.key === f.key) set({ form: { ...S.form, saved: clone(f.values) } });
     }
-    if (send) sendReport(await api.send([f.record]));
-    else toast(changed ? `${changed} değişiklik bu bilgisayara kaydedildi. Göndermek için “Kaydet ve gönder”i kullanın.` : "Kaydedilecek yeni değişiklik yok.", "ok");
+    if (send) {
+      const res = await api.send([f.record]);
+      sendReport(res);
+      followSettled(res, f.record);
+    } else toast(changed ? `${changed} değişiklik bu bilgisayara kaydedildi. Göndermek için “Kaydet ve gönder”i kullanın.` : "Kaydedilecek yeni değişiklik yok.", "ok");
     return true;
   } catch (err) {
     toast(errorText(err), "danger");
@@ -133,9 +136,10 @@ export function RecordView() {
   const { data: tree, error } = useLoad(() => (id ? api.record(id) : Promise.resolve(null)), [id, s.version]);
 
   const key = tree && (s.key && hasKey(tree, s.key) ? s.key : firstKey(tree));
+  // Also when an action dropped the loaded form (sent, undone, merged): it is read again.
   useEffect(() => {
     if (id && key && s.view === "form" && (!s.form || s.form.key !== key || s.form.record !== id)) loadForm(id, key);
-  }, [id, key, s.view]);
+  }, [id, key, s.view, !s.form]);
 
   if (!id) {
     return html`<div class="page"><div class="empty">${icon("records")}<strong>Kayıt seçilmedi</strong>
@@ -231,11 +235,21 @@ function Rail({ tree, current, view }) {
 }
 
 // ---------- unsent changes the server refused ----------
+// A provisional record that the server settled lives on under another number, or not at all.
+export function followSettled(res, id) {
+  const ident = (res && res.identity) || {};
+  const moved = [...(ident.created || []), ...(ident.merged || [])].find((item) => item.from === id);
+  if (moved) openRecord(moved.record);
+  else if ((ident.removed || []).some((item) => item.from === id)) go("records");
+}
+
 async function retrySend(tree) {
   if (!(await leaveFormGuard())) return;
   set({ busy: "Gönderiliyor…" });
   try {
-    sendReport(await api.send([tree.id]));
+    const res = await api.send([tree.id]);
+    sendReport(res);
+    followSettled(res, tree.id);
   } catch (err) {
     toast(errorText(err), "danger");
   } finally {
@@ -265,10 +279,71 @@ async function discardChanges(tree) {
   }
 }
 
+// ---------- records opened offline, and their merge into an existing record ----------
+function Provisional({ tree }) {
+  const s = useStore();
+  if (!tree.provisional) return null;
+  const error = tree.provisional.error;
+  return html`<div class=${"notice " + (error ? "danger" : "info")}>${icon(error ? "alert" : "clock")}
+    <div class="txt"><strong>Geçici kayıt: internet yokken açıldı, sunucuda henüz doğrulanmadı.</strong>
+      <span> Gönderirken hasta yeni ise REDCap'te kayıt açılır; zaten kayıtlıysa değerler mevcut kayda aktarılır.
+        Hasta erişiminiz olmayan bir grupta kayıtlıysa bu geçici kayıt silinir.</span>
+      ${error && html`<span> Son deneme: ${error}</span>`}</div>
+    <button class="btn sm" disabled=${!!s.busy} onClick=${() => retrySend(tree)}>${icon("send")} Şimdi gönder</button>
+  </div>`;
+}
+
+function MergeReview({ tree }) {
+  const s = useStore();
+  const review = tree.mergeReview;
+  const [choice, setChoice] = useState({});
+  if (!review) return null;
+  const rows = review.differences;
+  const ready = rows.every((d) => choice[d.key]);
+  const apply = async () => {
+    const keepServer = rows.filter((d) => choice[d.key] === "server").map((d) => d.key);
+    set({ busy: "Kaydediliyor…" });
+    try {
+      await api.resolveMerge(tree.id, keepServer);
+      toast("Seçimleriniz kaydedildi. Değişiklikler gönderilmeye hazır.", "ok");
+    } catch (err) {
+      toast(errorText(err), "danger");
+    } finally {
+      set({ busy: null, form: null });
+      await refreshSession();
+      bump();
+    }
+  };
+  const pick = (key, value) => setChoice({ ...choice, [key]: value });
+  return html`<div class="notice warn merge-review">${icon("alert")}
+    <div class="txt">
+      <strong>Geçici kayıt ${review.from}, hastanın bu kaydıyla birleştirildi.</strong>
+      <span> ${rows.length} alanda REDCap'teki değer çevrimdışı girilen değerden farklı. Her alan için kalacak değeri seçin; seçim bitene kadar bu kayıt gönderilmez.</span>
+      <table class="data merge-table">
+        <thead><tr><th>Alan</th><th>REDCap'teki değer</th><th>Bu bilgisayarda girilen</th></tr></thead>
+        <tbody>${rows.map((d) => html`<tr key=${d.key}>
+          <td>${d.label}${d.instance && d.instance !== "1" ? html` <span class="muted">(${d.instance})</span>` : ""}</td>
+          <td><label class="choice"><input type="radio" name=${"m-" + d.key} checked=${choice[d.key] === "server"} onChange=${() => pick(d.key, "server")} /> ${d.serverText}</label></td>
+          <td><label class="choice"><input type="radio" name=${"m-" + d.key} checked=${choice[d.key] === "local"} onChange=${() => pick(d.key, "local")} /> ${d.localText}</label></td>
+        </tr>`)}</tbody>
+      </table>
+      <div class="row-actions">
+        <button class="btn sm" onClick=${() => setChoice(Object.fromEntries(rows.map((d) => [d.key, "server"])))}>Hepsinde REDCap'teki kalsın</button>
+        <button class="btn sm" onClick=${() => setChoice(Object.fromEntries(rows.map((d) => [d.key, "local"])))}>Hepsinde girdiğim kalsın</button>
+        <button class="btn sm primary" disabled=${!ready || !!s.busy} onClick=${apply}>Seçimleri uygula</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function RecordNotices({ tree }) {
+  return html`<${MergeReview} key=${tree.id} tree=${tree} /><${Provisional} tree=${tree} /><${SendFailure} tree=${tree} />`;
+}
+
 function SendFailure({ tree }) {
   const s = useStore();
   const e = tree.sendError;
-  if (!e || !tree.pending) return null;
+  if (!e || !tree.pending || tree.provisional) return null;
   return html`<div class="notice danger send-failure">${icon("alert")}
     <div class="txt"><strong>Bu kayıttaki ${tree.pending} değişiklik REDCap'e gönderilemedi.</strong>
       <span> ${e.message}</span>
@@ -284,7 +359,7 @@ function Overview({ tree }) {
   const forms = [...new Map(tree.events.flatMap((ev) => ev.instances.flatMap((inst) => inst.forms)).map((f) => [f.name, f])).values()];
   const eventHasForm = (ev, name) => ev.instances.some((inst) => inst.forms.some((x) => x.name === name));
   const eventOptions = tree.events.map((e) => e.repeating && repeatOption(tree, "event", e.id)).filter(Boolean);
-  return html`<div class="sheet-area"><${SendFailure} tree=${tree} /><article class="sheet">
+  return html`<div class="sheet-area"><${RecordNotices} tree=${tree} /><article class="sheet">
     <header class="sheet-head"><div><h2>Kayıt özeti</h2><p class="sub">Tüm olaylardaki formların durumu. Açmak için bir simgeye tıklayın.</p></div></header>
     <div class="scroll" style="overflow-x:auto">
       <table class="grid-table">
@@ -351,7 +426,7 @@ function FormSheet({ tree }) {
   return html`
     <div class="sheet-area">
       <div style="max-width:1000px;margin:0 auto">
-        <${SendFailure} tree=${tree} />
+        <${RecordNotices} tree=${tree} />
         ${tree.state === "conflict" && html`<div class="notice danger">${icon("alert")}<div class="txt"><strong>Bu kayıt sunucuda başka biri tarafından da değiştirildi.</strong>
           <span> Göndermeden önce farklı olan değerleri karşılaştırın.</span></div><button class="btn sm" onClick=${() => toast("Karşılaştırma ekranı henüz yeni arayüze taşınmadı.")}>Farkları göster</button></div>`}
         ${suggCount > 0 && html`<div class="notice mark">${icon("sparkle")}
@@ -397,8 +472,8 @@ function FormSheet({ tree }) {
           : html`${icon("check")} Tüm değişiklikler kaydedildi ve gönderildi`}
       </span>
       <button class="btn" disabled=${!isDirty(f) || !!s.busy} onClick=${() => saveForm(false)} title="Ctrl+S">${icon("check")} Kaydet</button>
-      <button class="btn primary" disabled=${(!isDirty(f) && !tree.pending) || !!s.busy || tree.state === "conflict"} onClick=${() => saveForm(true)}
-        title=${tree.state === "conflict" ? "Çakışma çözülmeden gönderilemez" : ""}>${icon("send")} Kaydet ve gönder</button>
+      <button class="btn primary" disabled=${(!isDirty(f) && !tree.pending) || !!s.busy || tree.state === "conflict" || tree.state === "review"} onClick=${() => saveForm(true)}
+        title=${tree.state === "conflict" ? "Çakışma çözülmeden gönderilemez" : tree.state === "review" ? "Önce farklı değerleri seçin" : ""}>${icon("send")} Kaydet ve gönder</button>
     </div>`;
 }
 

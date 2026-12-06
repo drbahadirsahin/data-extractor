@@ -10,16 +10,16 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 @dataclass(frozen=True)
-class IdentityHashEntry:
-    project_id: str
-    tc_hash: str
+class IdentityIndexEntry:
+    """One record of this device's offline identity index (see identity_crypto.py)."""
+
     record: str
-    dag_unique_name: str | None = None
-    remote_updated_at: str | None = None
+    value: str
+    updated_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -119,14 +119,30 @@ class DataEntryStore:
                     SELECT project_id, event_id, record, field_name, value, repeat_instrument, instance
                     FROM redcap_data_values;
 
-                CREATE TABLE IF NOT EXISTS identity_hash_map (
+                -- This device's identity index: v = HMAC(device key, identity key) per record.
+                -- It holds no T.C. number and is useless without this device's key.
+                CREATE TABLE IF NOT EXISTS identity_index (
                     project_id TEXT NOT NULL,
-                    tc_hash TEXT NOT NULL,
                     record TEXT NOT NULL,
-                    dag_unique_name TEXT,
+                    value TEXT NOT NULL,
+                    key_id TEXT NOT NULL,
                     remote_updated_at TEXT,
                     last_synced_at TEXT NOT NULL,
-                    PRIMARY KEY (project_id, tc_hash)
+                    PRIMARY KEY (project_id, record)
+                );
+
+                -- Records entered while the server could not be reached. They wait here with
+                -- the identity sealed for the server until it says create, merge or refuse.
+                CREATE TABLE IF NOT EXISTS provisional_records (
+                    project_id TEXT NOT NULL,
+                    record TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    sealed TEXT NOT NULL,
+                    key_id TEXT NOT NULL,
+                    dag_id TEXT,
+                    created_at TEXT NOT NULL,
+                    last_error TEXT,
+                    PRIMARY KEY (project_id, record)
                 );
 
                 CREATE TABLE IF NOT EXISTS pending_changes (
@@ -179,8 +195,10 @@ class DataEntryStore:
                     ON redcap_data_values (project_id, record);
                 CREATE INDEX IF NOT EXISTS idx_redcap_data_field
                     ON redcap_data_values (project_id, field_name);
-                CREATE INDEX IF NOT EXISTS idx_identity_hash_record
-                    ON identity_hash_map (project_id, record);
+                CREATE INDEX IF NOT EXISTS idx_identity_index_value
+                    ON identity_index (project_id, value);
+                CREATE INDEX IF NOT EXISTS idx_provisional_value
+                    ON provisional_records (project_id, value);
                 CREATE INDEX IF NOT EXISTS idx_pending_changes_status
                     ON pending_changes (project_id, status);
                 """
@@ -253,50 +271,225 @@ class DataEntryStore:
                 ),
             )
 
-    def upsert_identity_hashes(self, entries: Iterable[IdentityHashEntry]) -> None:
+    # ---------- identity index ----------
+    def replace_identity_index(self, project_id: str, entries: Iterable[IdentityIndexEntry], key_id: str) -> int:
+        """Replace this device's index of a project with what the server just sent."""
         synced_at = utc_now()
         rows = [
-            (
-                entry.project_id,
-                entry.tc_hash,
-                entry.record,
-                entry.dag_unique_name,
-                entry.remote_updated_at,
-                synced_at,
-            )
+            (str(project_id), str(entry.record), str(entry.value), str(key_id), entry.updated_at, synced_at)
             for entry in entries
         ]
         with self.connect() as db:
+            db.execute("DELETE FROM identity_index WHERE project_id = ?", (str(project_id),))
             db.executemany(
                 """
-                INSERT INTO identity_hash_map(
-                    project_id,
-                    tc_hash,
-                    record,
-                    dag_unique_name,
-                    remote_updated_at,
-                    last_synced_at
-                )
+                INSERT OR REPLACE INTO identity_index(project_id, record, value, key_id, remote_updated_at, last_synced_at)
                 VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(project_id, tc_hash) DO UPDATE SET
-                    record = excluded.record,
-                    dag_unique_name = excluded.dag_unique_name,
-                    remote_updated_at = excluded.remote_updated_at,
-                    last_synced_at = excluded.last_synced_at
                 """,
                 rows,
             )
+        return len(rows)
 
-    def lookup_record_by_tc_hash(self, project_id: str, tc_hash: str) -> str | None:
+    def set_identity_value(self, project_id: str, record: str, value: str, key_id: str) -> None:
+        """Index one record right away, e.g. one just created, before the next sync."""
+        with self.connect() as db:
+            db.execute("DELETE FROM identity_index WHERE project_id = ? AND value = ? AND record <> ?", (str(project_id), str(value), str(record)))
+            db.execute(
+                """
+                INSERT INTO identity_index(project_id, record, value, key_id, remote_updated_at, last_synced_at)
+                VALUES (?, ?, ?, ?, NULL, ?)
+                ON CONFLICT(project_id, record) DO UPDATE SET value = excluded.value, key_id = excluded.key_id
+                """,
+                (str(project_id), str(record), str(value), str(key_id), utc_now()),
+            )
+
+    def record_for_identity_value(self, project_id: str, value: str, key_id: str) -> str | None:
         with self.connect() as db:
             row = db.execute(
-                """
-                SELECT record FROM identity_hash_map
-                WHERE project_id = ? AND tc_hash = ?
-                """,
-                (str(project_id), str(tc_hash)),
+                "SELECT record FROM identity_index WHERE project_id = ? AND value = ? AND key_id = ? ORDER BY record LIMIT 1",
+                (str(project_id), str(value), str(key_id)),
             ).fetchone()
         return str(row["record"]) if row is not None else None
+
+    def records_with_identity(self, project_id: str) -> set[str]:
+        with self.connect() as db:
+            rows = db.execute("SELECT record FROM identity_index WHERE project_id = ?", (str(project_id),)).fetchall()
+        return {str(row["record"]) for row in rows}
+
+    def clear_identity_data(self, key_id: str | None = None) -> None:
+        """Forget index values made with a device key that is no longer valid."""
+        with self.connect() as db:
+            if key_id is None:
+                db.execute("DELETE FROM identity_index")
+            else:
+                db.execute("DELETE FROM identity_index WHERE key_id = ?", (str(key_id),))
+
+    # ---------- provisional records ----------
+    def add_provisional_record(
+        self, project_id: str, record: str, *, value: str, sealed: str, key_id: str, dag_id: str | None
+    ) -> None:
+        created_at = utc_now()
+        with self.connect() as db:
+            db.execute(
+                """
+                INSERT INTO provisional_records(project_id, record, value, sealed, key_id, dag_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (str(project_id), str(record), str(value), str(sealed), str(key_id), dag_id, created_at),
+            )
+            self._upsert_record_sync_state(db, project_id=str(project_id), record=str(record), local_updated_at=created_at, dirty=True)
+
+    def provisional_records(self, project_id: str) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM provisional_records WHERE project_id = ? ORDER BY created_at, record", (str(project_id),)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def provisional_record_for_value(self, project_id: str, value: str, key_id: str) -> str | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT record FROM provisional_records WHERE project_id = ? AND value = ? AND key_id = ? LIMIT 1",
+                (str(project_id), str(value), str(key_id)),
+            ).fetchone()
+        return str(row["record"]) if row is not None else None
+
+    def note_provisional_error(self, project_id: str, record: str, message: str | None) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE provisional_records SET last_error = ? WHERE project_id = ? AND record = ?",
+                (message, str(project_id), str(record)),
+            )
+
+    def rename_record(self, project_id: str, old: str, new: str, *, record_id_field: str | None = None) -> None:
+        """Move everything this computer holds for a provisional record to its REDCap name."""
+        project_id, old, new = str(project_id), str(old), str(new)
+        with self.connect() as db:
+            for table in ("redcap_data_values", "pending_changes", "dynamic_query_cache"):
+                db.execute(f"UPDATE {table} SET record = ? WHERE project_id = ? AND record = ?", (new, project_id, old))
+            if record_id_field:
+                db.execute(
+                    "UPDATE redcap_data_values SET value = ? WHERE project_id = ? AND record = ? AND field_name = ?",
+                    (new, project_id, new, record_id_field),
+                )
+                db.execute(
+                    "UPDATE pending_changes SET new_value = ? WHERE project_id = ? AND record = ? AND field_name = ? AND status = 'queued'",
+                    (new, project_id, new, record_id_field),
+                )
+            state = db.execute("SELECT * FROM record_sync_state WHERE project_id = ? AND record = ?", (project_id, old)).fetchone()
+            db.execute("DELETE FROM record_sync_state WHERE project_id = ? AND record = ?", (project_id, old))
+            if state is not None:
+                self._upsert_record_sync_state(
+                    db,
+                    project_id=project_id,
+                    record=new,
+                    dag_unique_name=state["dag_unique_name"],
+                    local_updated_at=state["local_updated_at"],
+                    dirty=bool(state["dirty"]),
+                )
+            db.execute("DELETE FROM provisional_records WHERE project_id = ? AND record = ?", (project_id, old))
+
+    def merge_record_into(
+        self, project_id: str, source: str, target: str, *, skip_fields: Iterable[str] = ()
+    ) -> list[dict[str, Any]]:
+        """Move a provisional record's edits onto an existing record.
+
+        Each edit becomes an edit of the target, remembering the target's value it replaces
+        so that it can still be undone. Returns the edits that overwrite a different,
+        non-empty value of the target: the user must look at those. ``skip_fields`` (the
+        record id field) are dropped rather than moved.
+        """
+        project_id, source, target = str(project_id), str(source), str(target)
+        skipped = {str(name) for name in skip_fields if name}
+        differences: list[dict[str, Any]] = []
+        with self.connect() as db:
+            changes = db.execute(
+                """
+                SELECT * FROM pending_changes
+                WHERE project_id = ? AND record = ? AND status = 'queued'
+                ORDER BY created_at, id
+                """,
+                (project_id, source),
+            ).fetchall()
+            latest: dict[tuple[str, str, str, str], Any] = {}
+            for change in changes:
+                latest[(change["event_id"], change["field_name"], change["repeat_instrument"], change["instance"])] = change
+            for key, change in latest.items():
+                if key[1] in skipped:
+                    continue
+                where = "project_id = ? AND event_id = ? AND record = ? AND field_name = ? AND repeat_instrument = ? AND instance = ?"
+                current = db.execute(f"SELECT value, remote_updated_at, dag_unique_name FROM redcap_data_values WHERE {where}", (project_id, key[0], target, *key[1:])).fetchone()
+                theirs = str(current["value"]) if current is not None else None
+                ours = str(change["new_value"])
+                if theirs == ours:
+                    continue
+                if theirs not in (None, "") and ours != "":
+                    differences.append(
+                        {"event_id": key[0], "field_name": key[1], "repeat_instrument": key[2], "instance": key[3], "server": theirs, "local": ours}
+                    )
+                db.execute(
+                    """
+                    INSERT INTO pending_changes(project_id, event_id, record, field_name, repeat_instrument, instance,
+                        old_value, new_value, base_remote_updated_at, created_at, status, source, payload_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'merge', ?)
+                    """,
+                    (project_id, key[0], target, key[1], key[2], key[3], theirs, ours,
+                     current["remote_updated_at"] if current is not None else None, utc_now(), change["payload_json"]),
+                )
+                db.execute(
+                    f"""
+                    INSERT INTO redcap_data_values(project_id, event_id, record, field_name, value, repeat_instrument, instance,
+                        dag_unique_name, remote_updated_at, local_updated_at, source, dirty)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', 1)
+                    ON CONFLICT(project_id, event_id, record, field_name, repeat_instrument, instance)
+                    DO UPDATE SET value = excluded.value, local_updated_at = excluded.local_updated_at, source = 'local', dirty = 1
+                    """,
+                    (project_id, key[0], target, key[1], ours, key[2], key[3],
+                     current["dag_unique_name"] if current is not None else None,
+                     current["remote_updated_at"] if current is not None else None, utc_now()),
+                )
+            self._upsert_record_sync_state(db, project_id=project_id, record=target, local_updated_at=utc_now(), dirty=True)
+        self.delete_record_locally(project_id, source)
+        return differences
+
+    def delete_record_locally(self, project_id: str, record: str) -> None:
+        """Remove a record from this computer only: its values, unsent edits and state."""
+        project_id, record = str(project_id), str(record)
+        with self.connect() as db:
+            for table in ("redcap_data_values", "pending_changes", "record_sync_state", "provisional_records", "identity_index", "dynamic_query_cache"):
+                db.execute(f"DELETE FROM {table} WHERE project_id = ? AND record = ?", (project_id, record))
+
+    def discard_field_changes(self, project_id: str, record: str, keys: Iterable[tuple[str, str, str, str]]) -> int:
+        """Undo the queued edits of some fields of a record, as discard_record_changes does for all."""
+        project_id, record = str(project_id), str(record)
+        wanted = {tuple(str(part) for part in key) for key in keys}
+        undone = 0
+        with self.connect() as db:
+            changes = db.execute(
+                """
+                SELECT id, event_id, field_name, repeat_instrument, instance, old_value FROM pending_changes
+                WHERE project_id = ? AND record = ? AND status = 'queued' ORDER BY created_at DESC, id DESC
+                """,
+                (project_id, record),
+            ).fetchall()
+            for change in changes:
+                key = (change["event_id"], change["field_name"], change["repeat_instrument"], change["instance"])
+                if key not in wanted:
+                    continue
+                where = "project_id = ? AND event_id = ? AND record = ? AND field_name = ? AND repeat_instrument = ? AND instance = ?"
+                params = (project_id, key[0], record, *key[1:])
+                if change["old_value"] is None:
+                    db.execute(f"DELETE FROM redcap_data_values WHERE {where}", params)
+                else:
+                    db.execute(f"UPDATE redcap_data_values SET value = ?, dirty = 0, source = 'remote' WHERE {where}", (change["old_value"], *params))
+                db.execute("UPDATE pending_changes SET status = 'discarded' WHERE id = ?", (change["id"],))
+                undone += 1
+            remaining = db.execute(
+                "SELECT COUNT(*) AS n FROM pending_changes WHERE project_id = ? AND record = ? AND status = 'queued'", (project_id, record)
+            ).fetchone()["n"]
+            if not remaining:
+                self._upsert_record_sync_state(db, project_id=project_id, record=record, dirty=False)
+        return undone
 
     def upsert_remote_values(self, values: Iterable[RedcapDataValue]) -> None:
         synced_at = utc_now()
@@ -598,15 +791,16 @@ class DataEntryStore:
         return len(changes)
 
     def set_record_dag(self, project_id: str, record: str, dag_unique_name: str | None) -> None:
-        """Remember which data access group a record belongs to (e.g. a record just created)."""
-        if not dag_unique_name:
-            return
+        """Remember a record (e.g. one just created) and, when known, its data access group.
+
+        Without a group an existing record keeps the group it had.
+        """
         with self.connect() as db:
             self._upsert_record_sync_state(
                 db,
                 project_id=str(project_id),
                 record=str(record),
-                dag_unique_name=str(dag_unique_name),
+                dag_unique_name=str(dag_unique_name) if dag_unique_name else None,
             )
 
     def compare_remote_manifest(self, manifest: Iterable[RemoteRecordManifest]) -> SyncDelta:
@@ -751,6 +945,9 @@ class DataEntryStore:
         )
 
     def _migrate_schema(self, db: sqlite3.Connection) -> None:
+        # Version 3: the old pepper hashes cannot be matched by the new identity scheme.
+        db.execute("DROP INDEX IF EXISTS idx_identity_hash_record")
+        db.execute("DROP TABLE IF EXISTS identity_hash_map")
         redcap_columns = {
             str(row["name"])
             for row in db.execute("PRAGMA table_info(redcap_data_values)").fetchall()

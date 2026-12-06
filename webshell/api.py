@@ -105,6 +105,13 @@ class WebApi:
         self._push("pending", self.data.pending_total()["changes"])
         return result
 
+    @expose("resolveMerge")
+    def resolve_merge(self, record_id: str, keep_server: list[str] | None = None) -> dict[str, Any]:
+        """Finish reviewing a record that took over a provisional record's values."""
+        result = self.data.resolve_merge(str(record_id), [str(item) for item in keep_server or []])
+        self._push("pending", self.data.pending_total()["changes"])
+        return result
+
     # ---------- server ----------
     @expose(kind="job")
     def send(self, record_ids: list[str] | None = None, progress: Any = None, cancelled: Any = None) -> dict[str, Any]:
@@ -122,7 +129,9 @@ class WebApi:
 
     @expose("createRecord", kind="job")
     def create_record(self, tc_identity_no: str, dag_id: str | None = None, progress: Any = None, cancelled: Any = None) -> dict[str, Any]:
-        return self.data.create_record(str(tc_identity_no or ""), str(dag_id) if dag_id else None)
+        result = self.data.create_record(str(tc_identity_no or ""), str(dag_id) if dag_id else None)
+        self._push("pending", self.data.pending_total()["changes"])
+        return result
 
     # ---------- transition ----------
     @expose("openClassic", kind="main")

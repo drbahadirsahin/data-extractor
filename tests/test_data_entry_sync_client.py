@@ -9,7 +9,6 @@ from data_entry_sync_client import (
     encode_list_param,
     load_data_entry_sync_config,
     parse_external_module_response,
-    parse_identity_hash_map_response,
     parse_record_data_response,
     parse_sync_manifest_response,
 )
@@ -78,21 +77,6 @@ class DataEntrySyncClientTests(unittest.TestCase):
         self.assertEqual(json.loads(payload["fields"]), ["hasta_ad"])
         self.assertEqual(json.loads(payload["events"]), ["event_1_arm_1"])
         self.assertEqual(payload["since"], "2026-05-23 00:00:00")
-
-    def test_client_posts_identity_hash_action(self) -> None:
-        client = DataEntrySyncClient(
-            DataEntrySyncConfig(api_url="https://redcap.example/api/", prefix="tc_hash"),
-            api_token="secret",
-        )
-        with patch.object(
-            client,
-            "_post_external_module",
-            return_value={"project_id": "17", "rows": [{"record": "1", "identity_hash": "hash"}]},
-        ) as post:
-            response = client.get_identity_hash_map()
-
-        self.assertEqual(post.call_args.args[0]["action"], "get-identity-hash-map")
-        self.assertEqual(response.entries[0].tc_hash, "hash")
 
     def test_parse_external_module_error_response_raises(self) -> None:
         with self.assertRaises(DataEntrySyncError):
@@ -350,27 +334,6 @@ class DataEntrySyncClientTests(unittest.TestCase):
         self.assertEqual(by_field["hasta_ad"].dag_unique_name, "96")
         self.assertNotIn("data_access_group_id", by_field)
         self.assertNotIn("data_access_group", by_field)
-
-    def test_parse_identity_hash_map_accepts_identity_hash_key(self) -> None:
-        response = parse_identity_hash_map_response(
-            {
-                "project_id": "17",
-                "rows": [
-                    {
-                        "record": "123",
-                        "identity_hash": "hashed-tc",
-                        "identity_hash_updated_at": "2026-05-24 10:31:00",
-                    }
-                ],
-            }
-        )
-
-        self.assertEqual(response.project_id, "17")
-        self.assertEqual(len(response.entries), 1)
-        self.assertEqual(response.entries[0].project_id, "17")
-        self.assertEqual(response.entries[0].record, "123")
-        self.assertEqual(response.entries[0].tc_hash, "hashed-tc")
-        self.assertEqual(response.entries[0].remote_updated_at, "2026-05-24 10:31:00")
 
 
 if __name__ == "__main__":

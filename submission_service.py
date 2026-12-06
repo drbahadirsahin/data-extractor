@@ -6,18 +6,28 @@ from datetime import date, datetime
 from pathlib import Path
 import re
 import unicodedata
-from typing import Any
+from typing import Any, Protocol
 
 from openpyxl import Workbook
 from pydantic import BaseModel, ValidationError
 
 from dictionary_parser import FieldSpec
-from identity_registry_client import IdentityRegistryClient, IdentityRegistryError
+from identity_crypto import valid_tc_or_none
 from llm_provider import API_KEY_PROVIDER_NAMES, can_resolve_api_key, create_provider
 from redcap_client import RedcapClient
 from run_extraction import ExtractionFieldResult, normalize_json_response_text
 from workspace_extraction import PatientExtractionResult
 from workspace_review import serialize_review_value
+
+
+class IdentityLookup(Protocol):
+    """Finds or opens a patient's record by T.C. kimlik no (services.identity.SubmissionIdentity)."""
+
+    def lookup_record_id(self, tc_identity_no: str) -> str | None:
+        ...
+
+    def create_record_by_tc(self, tc_identity_no: str) -> Any:
+        ...
 
 
 class SubmissionValidationError(RuntimeError):
@@ -282,7 +292,7 @@ def resolve_patient_submission_plan(
     repeating_forms: set[str] | None,
     repeating_events: set[str] | None,
     form_event_map: dict[str, list[str]] | None,
-    identity_client: IdentityRegistryClient | None,
+    identity_client: IdentityLookup | None,
     manual_tc_identity_no: str | None = None,
 ) -> PatientSubmissionPlan:
     tc_identity_no = (
@@ -453,7 +463,7 @@ def submit_patient_plan(
     *,
     plan: PatientSubmissionPlan,
     redcap_client: RedcapClient,
-    identity_client: IdentityRegistryClient | None,
+    identity_client: IdentityLookup | None,
 ) -> str:
     force_auto_number = False
     if not plan.payload_rows:
@@ -1337,9 +1347,7 @@ def extract_record_id(result: PatientExtractionResult) -> str | None:
 
 
 def normalize_tc_identity_no(value: Any) -> str | None:
+    """Eleven digits with valid check digits, or ``None``."""
     if value in {None, ""}:
         return None
-    digits = "".join(ch for ch in str(value) if ch.isdigit())
-    if len(digits) != 11:
-        return None
-    return digits
+    return valid_tc_or_none(value)

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 from urllib import error, parse, request
 
-from data_entry_store import IdentityHashEntry, RedcapDataValue, RemoteRecordManifest
+from data_entry_store import RedcapDataValue, RemoteRecordManifest
 from http_client import urlopen
 from redcap_client import build_redcap_api_url_candidates, extract_xml_error_message
 
@@ -21,7 +21,6 @@ class DataEntrySyncConfig:
     prefix: str = "tc_hash"
     manifest_action: str = "get-sync-manifest"
     record_data_action: str = "get-record-data"
-    identity_hash_action: str = "get-identity-hash-map"
     timeout_seconds: int = 60
 
     @property
@@ -42,13 +41,6 @@ class SyncManifestResponse:
 class RecordDataResponse:
     project_id: str | None
     values: list[RedcapDataValue]
-    raw: Any
-
-
-@dataclass(frozen=True)
-class IdentityHashMapResponse:
-    project_id: str | None
-    entries: list[IdentityHashEntry]
     raw: Any
 
 
@@ -115,15 +107,6 @@ class DataEntrySyncClient:
             )
         )
         return parse_record_data_response(response)
-
-    def get_identity_hash_map(self, *, since: str | None = None) -> IdentityHashMapResponse:
-        response = self._post_external_module(
-            self._payload_with_optional_params(
-                {"action": self.config.identity_hash_action},
-                since=since,
-            )
-        )
-        return parse_identity_hash_map_response(response)
 
     def _payload_with_optional_params(
         self,
@@ -233,7 +216,6 @@ def load_data_entry_sync_config(app_config: dict[str, Any], *, api_url: str | No
         prefix=str(payload.get("prefix") or identity_payload.get("prefix") or "tc_hash"),
         manifest_action=str(payload.get("manifest_action") or "get-sync-manifest"),
         record_data_action=str(payload.get("record_data_action") or "get-record-data"),
-        identity_hash_action=str(payload.get("identity_hash_action") or "get-identity-hash-map"),
         timeout_seconds=int(payload.get("timeout_seconds", 60) or 60),
     )
 
@@ -510,38 +492,6 @@ def parse_wide_record_row(row: dict[str, Any], *, root: dict[str, Any]) -> list[
             )
         )
     return values
-
-
-def parse_identity_hash_map_response(payload: Any) -> IdentityHashMapResponse:
-    data = unwrap_payload(payload)
-    if isinstance(data, list):
-        root: dict[str, Any] = {}
-        rows = data
-    elif isinstance(data, dict):
-        root = data
-        rows = first_list(root, ["rows", "data", "records", "hashes"])
-    else:
-        root = {}
-        rows = []
-    project_id = optional_text(root.get("project_id"))
-    entries: list[IdentityHashEntry] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        record = first_text(row, ["record", "record_id"])
-        identity_hash = first_text(row, ["identity_hash", "tc_hash", "hash"])
-        if not record or not identity_hash:
-            continue
-        entries.append(
-            IdentityHashEntry(
-                project_id=first_text(row, ["project_id"]) or project_id or "",
-                tc_hash=identity_hash,
-                record=record,
-                dag_unique_name=dag_identifier_from_payload(row),
-                remote_updated_at=first_text(row, ["identity_hash_updated_at", "remote_updated_at", "updated_at"]),
-            )
-        )
-    return IdentityHashMapResponse(project_id=project_id, entries=entries, raw=payload)
 
 
 def unwrap_payload(payload: Any) -> Any:

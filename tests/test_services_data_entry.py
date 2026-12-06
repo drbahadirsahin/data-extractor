@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from data_entry_store import DataEntryStore, RedcapDataValue
+from data_entry_sync_client import RecordDataResponse
 from services.data_entry import data_entry_store_path
 from services.data_entry_service import DataEntryService, evaluate_fields
 from redcap_client import RedcapAPIError
@@ -15,6 +16,7 @@ from services.errors import ServiceError
 from services.redcap_errors import explain_import_error
 from services.projects import ProjectService, apply_user_context_to_project_token
 from settings_store import AppSettings, RedcapProjectToken
+from tests.identity_fakes import FakeIdentityServer, valid_tc
 
 PROJECT_ID = "17"
 
@@ -23,8 +25,14 @@ class FakeSecretsStore:
     def __init__(self, values=None):
         self.values = values or {}
 
-    def get(self, key):
-        return self.values.get(key)
+    def get(self, key, default=None):
+        return self.values.get(key, default)
+
+    def set(self, key, value):
+        self.values[key] = value
+
+    def delete(self, key):
+        self.values.pop(key, None)
 
 
 class FakeSettingsStore:
@@ -51,15 +59,22 @@ class FakeRedcapClient:
         return [str(record.get("record_id", "")) for record in records]
 
 
-class FakeIdentityClient:
-    created: list = []
+class FakeRecordSource:
+    """get-record-data for the few records the identity server matches."""
+
+    values: dict = {}
 
     def __init__(self, config, api_token):
-        self.config = config
+        pass
 
-    def create_record_by_tc(self, tc):
-        self.created.append(tc)
-        return SimpleNamespace(record_id="9001", created=True, raw={})
+    def get_record_data(self, *, records=None, fields=None, events=None, since=None):
+        found = [value for record in records or [] for value in self.values.get(str(record), [])]
+        return RecordDataResponse(project_id=PROJECT_ID, values=found, raw={})
+
+
+TC_NEW = valid_tc("123456789")
+TC_KNOWN = valid_tc("234567891")
+TC_HIDDEN = valid_tc("345678912")
 
 
 FIELDS = [
@@ -182,11 +197,13 @@ class DataEntryServiceTests(unittest.TestCase):
         FakeRedcapClient.calls = []
         FakeRedcapClient.behaviors = []
         FakeRedcapClient.error = None
-        FakeIdentityClient.created = []
+        FakeRecordSource.values = {}
+        self.identity = FakeIdentityServer()
         self.service = DataEntryService(
             self.runtime,
             redcap_client_factory=FakeRedcapClient,
-            identity_client_factory=FakeIdentityClient,
+            identity_client_factory=self.identity.factory,
+            sync_client_factory=FakeRecordSource,
         )
 
     def tearDown(self) -> None:
@@ -321,14 +338,6 @@ class DataEntryServiceTests(unittest.TestCase):
         self.assertEqual(explain_import_error("REDCap API request failed: timed out")["reason"], "network")
         self.assertEqual(explain_import_error("something odd")["reason"], "other")
 
-    def test_create_record_validates_number_and_calls_registry(self) -> None:
-        with self.assertRaises(ServiceError):
-            self.service.create_record("123")
-        result = self.service.create_record("10000000146")
-        self.assertEqual(result, {"id": "9001", "created": True, "tcMasked": result["tcMasked"]})
-        self.assertNotIn("10000000146", result["tcMasked"])
-        self.assertEqual(FakeIdentityClient.created, ["10000000146"])
-
     def test_add_repeat_creates_an_editable_instance(self) -> None:
         added = self.service.add_repeat("1", "form", "", "lab")
         form = self.service.form("1", added["key"])
@@ -389,6 +398,195 @@ class FakeDagClient:
         return dag_context(data_access_group_unique_name)
 
 
+class PatientIdentityTests(DataEntryServiceTests):
+    """New records by T.C. kimlik no: local index, identity server, offline provisional records."""
+
+    def project(self):
+        return self.service.projects.require_current()
+
+    def register(self) -> None:
+        self.service.identity.device(self.project())
+
+    def edit(self, record: str, **changes) -> None:
+        key = self.form_key(record, "hasta")
+        values = self.service.form(record, key)["values"]
+        self.service.save_form(record, key, {**values, **changes})
+
+    def assert_number_not_stored(self, tc: str) -> None:
+        for path in self.app_home.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(tc.encode(), path.read_bytes(), path.name)
+        self.assertNotIn(tc, json.dumps(self.runtime.secrets_store.values))
+
+    def test_a_bad_number_is_refused_before_anything_is_asked(self) -> None:
+        for bad in ("123", "12345678901"):
+            with self.assertRaises(ServiceError) as caught:
+                self.service.create_record(bad)
+            self.assertEqual(caught.exception.code, "bad_tc")
+        self.assertEqual(self.identity.calls, [])
+
+    def test_new_patient_gets_a_record_once(self) -> None:
+        result = self.service.create_record(TC_NEW)
+        self.assertEqual((result["outcome"], result["created"]), ("created", True))
+        record = result["id"]
+        self.assertEqual(self.identity.record_of(TC_NEW), record)
+        self.assertEqual(self.identity.calls, ["register-device", "resolve-identity", "resolve-identity"])
+
+        again = self.service.create_record(TC_NEW)
+        self.assertEqual((again["outcome"], again["id"], again["created"]), ("existing", record, False))
+        self.assertEqual(len(self.identity.calls), 3, "a patient known here opens without the server")
+        self.assertEqual([item["id"] for item in self.service.list_records(TC_NEW)], [record])
+        self.assert_number_not_stored(TC_NEW)
+
+    def test_device_is_registered_once_and_kept_with_the_secrets(self) -> None:
+        self.service.create_record(TC_NEW)
+        self.service.create_record(TC_KNOWN)
+        self.assertEqual(self.identity.calls.count("register-device"), 1)
+        names = [name for name in self.runtime.secrets_store.values if name.startswith("identity_device::")]
+        self.assertEqual(names, ["identity_device::redcap.example::project-17"])
+
+    def test_patient_known_to_the_server_opens_the_existing_record(self) -> None:
+        self.identity.add_patient("7", TC_KNOWN)
+        FakeRecordSource.values = {"7": [remote("7", "record_id", "7"), remote("7", "hasta_ad", "GH")]}
+        result = self.service.create_record(TC_KNOWN)
+        self.assertEqual((result["outcome"], result["id"], result["created"]), ("existing", "7", False))
+        self.assertEqual(len(self.identity.links), 1, "nothing new on the server")
+        self.assertIn("7", {item["id"] for item in self.service.list_records()})
+        self.assertEqual([item["id"] for item in self.service.list_records(TC_KNOWN)], ["7"])
+
+    def test_patient_in_a_group_the_user_cannot_see_is_only_reported(self) -> None:
+        self.identity.allowed_groups = {None}
+        self.identity.add_patient("55", TC_HIDDEN, group="9")
+        result = self.service.create_record(TC_HIDDEN)
+        self.assertEqual(result, {"outcome": "inaccessible", "id": None, "record": "55", "created": False})
+        self.assertEqual(len(self.identity.links), 1)
+        self.assertNotIn("55", {item["id"] for item in self.service.list_records()})
+
+    def test_without_registration_offline_says_what_to_do(self) -> None:
+        self.identity.offline = True
+        with self.assertRaises(ServiceError) as caught:
+            self.service.create_record(TC_NEW)
+        self.assertEqual(caught.exception.code, "device_unregistered")
+
+    def test_offline_record_is_provisional_until_sent(self) -> None:
+        self.register()
+        self.identity.offline = True
+        result = self.service.create_record(TC_NEW)
+        provisional = result["id"]
+        self.assertEqual((result["outcome"], result["provisional"]), ("provisional", True))
+        self.assertTrue(provisional.startswith("G-"))
+        self.edit(provisional, hasta_ad="YZ", kilo="81")
+        listed = {item["id"]: item for item in self.service.list_records()}
+        self.assertTrue(listed[provisional]["provisional"])
+        self.assertEqual([item["id"] for item in self.service.list_records(TC_NEW)], [provisional])
+        self.assertEqual(self.service.create_record(TC_NEW)["id"], provisional, "found again offline")
+
+        offline_send = self.service.send()
+        self.assertEqual([item["record"] for item in offline_send["failed"]], [provisional])
+        self.assertEqual(FakeRedcapClient.calls, [], "never sent under its local name")
+        self.assertIn("ulaşılamadı", self.service.record_tree(provisional)["provisional"]["error"])
+
+        self.identity.offline = False
+        result = self.service.send()
+        record = self.identity.record_of(TC_NEW)
+        self.assertEqual(result["identity"]["created"], [{"from": provisional, "record": record}])
+        self.assertEqual(result["failed"], [])
+        sent = {key: value for rows in FakeRedcapClient.calls for row in rows for key, value in row.items()}
+        self.assertEqual((sent["record_id"], sent["hasta_ad"], sent["kilo"]), (record, "YZ", "81"))
+        listed = {item["id"]: item for item in self.service.list_records()}
+        self.assertNotIn(provisional, listed)
+        self.assertFalse(listed[record]["provisional"])
+        self.assertEqual(self.service.send_failures(), {})
+        self.assert_number_not_stored(TC_NEW)
+
+    def test_offline_patient_who_had_a_record_is_merged_for_review(self) -> None:
+        self.register()
+        self.identity.add_patient("1", TC_KNOWN)
+        self.identity.offline = True
+        provisional = self.service.create_record(TC_KNOWN)["id"]
+        self.edit(provisional, hasta_ad="AB", kilo="72", boy="180")
+
+        self.identity.offline = False
+        result = self.service.send()
+
+        self.assertEqual(result["identity"]["merged"], [{"from": provisional, "record": "1", "differences": 1}])
+        self.assertEqual(FakeRedcapClient.calls, [], "held back until reviewed")
+        tree = self.service.record_tree("1")
+        self.assertEqual(tree["state"], "review")
+        differences = tree["mergeReview"]["differences"]
+        self.assertEqual([(d["field_name"], d["label"], d["server"], d["local"]) for d in differences], [("kilo", "Kilo", "70", "72")])
+        self.assertEqual({item["id"]: item["state"] for item in self.service.list_records()}["1"], "review")
+
+        self.assertEqual(self.service.resolve_merge("1", [differences[0]["key"]]), {"keptServer": 1})
+        self.assertIsNone(self.service.record_tree("1")["mergeReview"])
+        self.service.send()
+        sent = {key: value for rows in FakeRedcapClient.calls for row in rows for key, value in row.items()}
+        self.assertEqual(sent.get("boy"), "180")
+        self.assertNotIn("kilo", sent, "the REDCap value was kept")
+        self.assertNotIn(provisional, {item["id"] for item in self.service.list_records()})
+
+    def test_offline_patient_in_a_hidden_group_is_removed_on_send(self) -> None:
+        self.register()
+        self.identity.allowed_groups = {None}
+        self.identity.add_patient("55", TC_HIDDEN, group="9")
+        self.identity.offline = True
+        provisional = self.service.create_record(TC_HIDDEN)["id"]
+        self.edit(provisional, hasta_ad="QQ")
+
+        self.identity.offline = False
+        result = self.service.send()
+
+        self.assertEqual(result["identity"]["removed"], [{"from": provisional, "record": "55"}])
+        self.assertEqual(FakeRedcapClient.calls, [])
+        self.assertEqual(self.store.pending_changes(PROJECT_ID), [])
+        self.assertNotIn(provisional, {item["id"] for item in self.service.list_records()})
+        self.assertEqual(len(self.identity.links), 1)
+
+    def test_sync_downloads_the_identity_index(self) -> None:
+        self.identity.add_patient("2", TC_KNOWN)
+
+        class QuietSync:
+            def __init__(self, store, client):
+                pass
+
+            def sync_read_only(self):
+                return SimpleNamespace(manifest_records=0, pulled_records=[], conflict_records=[], values_updated=0)
+
+        with mock.patch("services.data_entry_service.DataEntrySyncService", QuietSync):
+            result = self.service.sync()
+            self.assertEqual((result["identities"], result["identityError"]), (1, None))
+            self.assertEqual([item["id"] for item in self.service.list_records(TC_KNOWN)], ["2"])
+
+            self.identity.rotate(bytes(32))
+            result = self.service.sync()
+        self.assertEqual(result["identities"], 1)
+        self.assertEqual(self.store.records_with_identity(PROJECT_ID), {"2"})
+        self.assertEqual([item["id"] for item in self.service.list_records(TC_KNOWN)], ["2"], "found with the new key")
+
+    def test_sync_still_works_when_the_identity_server_refuses(self) -> None:
+        self.register()
+        self.identity.revoked.update(self.identity.devices)
+
+        class QuietSync:
+            def __init__(self, store, client):
+                pass
+
+            def sync_read_only(self):
+                return SimpleNamespace(manifest_records=0, pulled_records=[], conflict_records=[], values_updated=0)
+
+        with mock.patch("services.data_entry_service.DataEntrySyncService", QuietSync):
+            result = self.service.sync()
+        self.assertIn("yöneticisi", result["identityError"])
+
+    def test_revoked_device_is_refused_and_not_registered_again(self) -> None:
+        self.register()
+        self.identity.revoked.update(self.identity.devices)
+        with self.assertRaises(ServiceError) as caught:
+            self.service.create_record(TC_NEW)
+        self.assertEqual(caught.exception.code, "device_revoked")
+        self.assertEqual(len(self.identity.devices), 1)
+
+
 class MultiGroupTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -409,8 +607,9 @@ class MultiGroupTests(unittest.TestCase):
         self.runtime.app_config = {"redcap_user_context": {"enabled": True}}
         apply_user_context_to_project_token(self.runtime.settings.redcap.saved_project_tokens[0], dag_context("a_grubu"))
         FakeDagClient.switches = []
-        FakeIdentityClient.created = []
         self.projects = ProjectService(self.runtime, client_factory=FakeDagClient)
+        group_ids = {unique: dag_id for unique, dag_id, _name in DAG_OPTIONS}
+        self.identity = FakeIdentityServer(active_group=lambda: group_ids.get(self.projects.active_dag_id()))
         self.imports: list[tuple[str | None, str]] = []
         service_ref = self
 
@@ -423,7 +622,7 @@ class MultiGroupTests(unittest.TestCase):
             self.runtime,
             projects=self.projects,
             redcap_client_factory=RecordingClient,
-            identity_client_factory=FakeIdentityClient,
+            identity_client_factory=self.identity.factory,
             sync_client_factory=lambda config, token: object(),
         )
 
@@ -534,14 +733,33 @@ class MultiGroupTests(unittest.TestCase):
         self.assertEqual(len(self.store.pending_changes(PROJECT_ID)), 1)
 
     def test_new_record_in_another_group_is_tagged_and_kept_in_view(self) -> None:
-        result = self.service.create_record("10000000146", "b_grubu")
+        result = self.service.create_record(TC_NEW, "b_grubu")
         self.assertTrue(result["created"])
+        record = result["id"]
+        self.assertEqual(self.identity.groups[record], "2", "created while the chosen group was active")
         self.assertEqual(FakeDagClient.switches, ["b_grubu", "a_grubu"])
         self.assertEqual(self.projects.active_dag_id(), "a_grubu")
         self.assertEqual(self.service.dag_selection(), ["a_grubu", "b_grubu"])
         records = {item["id"]: item for item in self.service.list_records()}
-        self.assertEqual(records["9001"]["dag"], "b_grubu")
-        self.assertEqual(self.service.record_tree("9001")["dag"], "b_grubu")
+        self.assertEqual(records[record]["dag"], "b_grubu")
+        self.assertEqual(self.service.record_tree(record)["dag"], "b_grubu")
+
+    def test_record_opened_offline_is_created_in_its_group_on_send(self) -> None:
+        self.service.identity.device(self.projects.require_current())
+        self.identity.offline = True
+        provisional = self.service.create_record(TC_NEW, "b_grubu")["id"]
+        self.assertEqual(FakeDagClient.switches, [], "nothing to switch while offline")
+        self.edit_name(provisional)
+
+        self.identity.offline = False
+        result = self.service.send()
+
+        record = result["identity"]["created"][0]["record"]
+        self.assertEqual(result["identity"]["created"], [{"from": provisional, "record": record}])
+        self.assertEqual(self.identity.groups[record], "2")
+        self.assertEqual(self.imports, [("b_grubu", record)])
+        self.assertEqual(self.projects.active_dag_id(), "a_grubu")
+        self.assertEqual(self.store.pending_changes(PROJECT_ID), [])
 
 
 class ProjectServiceTests(unittest.TestCase):

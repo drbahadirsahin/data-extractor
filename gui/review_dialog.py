@@ -33,7 +33,8 @@ from PySide6.QtWidgets import (
 )
 
 from gui.i18n import tr
-from identity_registry_client import IdentityRegistryClient, IdentityRegistryError, load_identity_registry_config
+from data_entry_store import DataEntryStore
+from identity_registry_client import IdentityRegistryError
 from llm_provider import merge_llm_settings
 from release_profile import show_model_settings
 from redcap_client import RedcapClient, RedcapAPIError
@@ -51,6 +52,8 @@ from submission_service import (
     resolve_patient_submission_plan,
     submit_patient_plan,
 )
+from services.data_entry import current_redcap_project_token, data_entry_store_path
+from services.identity import PatientIdentity, SubmissionIdentity
 from workspace_extraction import PatientExtractionResult
 from workspace_flow import ensure_server_metadata_in_config, reload_workspace_bundle
 from workspace_review import (
@@ -714,10 +717,15 @@ class ReviewDialog(QDialog):
             )
             return
 
-        identity_config = load_identity_registry_config(self.runtime.app_config)
-        if not identity_config.api_url:
-            identity_config.api_url = api_url or ""
-        identity_client = IdentityRegistryClient(identity_config, api_token) if identity_config.enabled else None
+        project = current_redcap_project_token(self.runtime.settings)
+        identity_client = (
+            SubmissionIdentity(
+                PatientIdentity(self.runtime, DataEntryStore(data_entry_store_path(self.runtime.app_home)), lambda _project: api_token),
+                project,
+            )
+            if project is not None
+            else None
+        )
         redcap_client = RedcapClient(api_url=api_url, api_token=api_token)
         self.refresh_submission_metadata(api_url=api_url, api_token=api_token)
 

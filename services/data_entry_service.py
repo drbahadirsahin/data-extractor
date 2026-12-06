@@ -11,6 +11,7 @@ interface never has to understand REDCap's event/repeat rules.
 from __future__ import annotations
 
 import logging
+import secrets
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -37,7 +38,8 @@ from data_entry_store import DataEntryStore
 from data_entry_sync_client import DataEntrySyncClient, load_data_entry_sync_config
 from data_entry_sync_service import DataEntrySyncService
 from dynamic_sql import DynamicSqlError, DynamicSqlEvaluator
-from identity_registry_client import IdentityRegistryClient, load_identity_registry_config
+from identity_crypto import valid_tc_or_none
+from identity_registry_client import IdentityRegistryClient, IdentityRegistryError
 from redcap_calc import evaluate_redcap_calc
 from redcap_client import RedcapClient
 from redcap_numeric import is_redcap_integer_validation, is_redcap_number_validation
@@ -48,16 +50,24 @@ from services.data_entry import (
     data_entry_label_fields,
     data_entry_store_path,
     field_repeat_instrument_map_for_bundle,
-    mask_tc_identity,
     project_config_needs_server_metadata,
     project_record_id_field,
     repeat_context_options,
 )
 from services.errors import ServiceError
+from services.identity import (
+    OUTCOME_ACCESSIBLE,
+    OUTCOME_CREATED,
+    OUTCOME_INACCESSIBLE,
+    OUTCOME_NONE,
+    IdentityKeys,
+    PatientIdentity,
+    result_error_message,
+)
+from services.identity import service_error as identity_service_error
 from services.projects import NO_DAG_ID, ProjectService, dag_option_id, dag_option_identifiers, dag_option_name, dag_options
 from services.redcap_branching import evaluate_branching_logic
 from services.redcap_errors import explain_import_error
-from submission_service import normalize_tc_identity_no
 from workspace_flow import WorkspaceBundle, ensure_server_metadata_in_config, load_workspace_bundle
 
 STATUS_EMPTY = "empty"
@@ -69,6 +79,9 @@ LAST_SYNC_CACHE_KEY = "web_ui_last_sync"
 DAG_SELECTION_CACHE_KEY = "web_ui_dag_selection"
 SEND_FAILURES_CACHE_KEY = "web_ui_send_failures"
 SEARCHABLE_CHOICE_COUNT = 12
+PROVISIONAL_PREFIX = "G-"
+MERGE_REVIEWS_CACHE_KEY = "identity_merge_reviews"
+IDENTITY_BATCH = 100
 
 
 def value_is_filled(value: Any) -> bool:
@@ -216,6 +229,7 @@ class DataEntryService:
         self.sync_client_factory = sync_client_factory
         self.store = DataEntryStore(data_entry_store_path(runtime.app_home))
         self.browser = DataEntryRecordBrowser(self.store)
+        self.identity = PatientIdentity(runtime, self.store, self.projects.token, client_factory=identity_client_factory)
         self._lock = threading.RLock()
         self._bundle: tuple[str, WorkspaceBundle] | None = None
         # Repeat instances the user added but has not saved yet, per record.
@@ -338,18 +352,23 @@ class DataEntryService:
     def list_records(self, search: str = "") -> list[dict[str, Any]]:
         project = self.projects.require_current()
         search_text = str(search or "").strip() or None
+        # A T.C. number is never searched as text: it becomes this device's index value.
+        identity_value = self.identity.local_value(project, search_text) if valid_tc_or_none(search_text) else None
+        if identity_value:
+            search_text = None
         label_fields = data_entry_label_fields(self.runtime.app_config)
         records = self.browser.list_records(
             project.project_id,
             search=search_text,
-            dag_identifiers=self._listed_dag_identifiers(project),
+            identity_value=identity_value,
+            dag_identifiers=None if identity_value else self._listed_dag_identifiers(project),
             label_fields=label_fields,
             limit=RECORD_LIST_LIMIT,
         )
         # Records with unsent changes never disappear from view, whatever group they are in.
         listed = {item.record for item in records}
         waiting = {str(item.get("record")) for item in self.store.pending_changes(project.project_id)} - listed
-        if waiting:
+        if waiting and not identity_value:
             records = sorted(
                 [
                     *records,
@@ -360,16 +379,19 @@ class DataEntryService:
                 key=lambda item: item.record,
             )
         failures = self.send_failures()
+        reviews = self.merge_reviews()
         return [
             {
                 "id": item.record,
+                "provisional": bool(item.provisional),
+                "mergeReview": item.record in reviews,
                 "label": item.label if item.label and item.label != item.record else "",
                 "dag": item.dag_unique_name,
                 "pending": int(item.pending_change_count or 0),
                 "conflict": bool(item.conflict),
                 "dirty": bool(item.dirty),
                 "updated": item.local_updated_at or item.remote_updated_at or item.last_synced_at,
-                "state": self._record_state(item.conflict, item.pending_change_count, failures.get(item.record)),
+                "state": "review" if item.record in reviews else self._record_state(item.conflict, item.pending_change_count, failures.get(item.record)),
                 "sendError": failures.get(item.record) if item.pending_change_count else None,
             }
             for item in records
@@ -587,12 +609,19 @@ class DataEntryService:
         statuses = [item for event in tree_events for inst in event["instances"] for form in inst["forms"] for item in form["items"]]
         pending = [item for item in self.store.pending_changes(project.project_id) if str(item.get("record")) == str(record_id)]
         failure = self.send_failures().get(str(record_id)) if pending else None
+        review = self.merge_review(str(record_id))
+        provisional = next(
+            (item for item in self.store.provisional_records(project.project_id) if str(item["record"]) == str(record_id)),
+            None,
+        )
         return {
             "id": str(record_id),
             "dag": self._record_dags.get(str(record_id)),
             "conflict": bool(model.conflict),
-            "state": self._record_state(model.conflict, len(pending), failure),
+            "state": "review" if review else self._record_state(model.conflict, len(pending), failure),
             "sendError": failure,
+            "provisional": {"error": provisional.get("last_error")} if provisional else None,
+            "mergeReview": review,
             "pending": len(pending),
             "complete": sum(1 for item in statuses if item["status"] == STATUS_COMPLETE),
             "total": len(statuses),
@@ -669,16 +698,25 @@ class DataEntryService:
 
     # ---------- sending ----------
     def send(self, record_ids: list[str] | None = None) -> dict[str, Any]:
-        """Send pending local changes to REDCap. Records in conflict are skipped."""
+        """Send pending local changes to REDCap. Records in conflict are skipped.
+
+        Records opened offline are first checked with the identity server (see
+        ``settle_provisional``); one still provisional is never sent under its local name.
+        """
         project = self.projects.require_current()
         token = self.projects.token(project)
         bundle = self.bundle()
-        pending = self.store.pending_changes(project.project_id)
         wanted = {str(item) for item in record_ids} if record_ids else None
+        settled = self.settle_provisional(project, wanted)
+        if wanted is not None:
+            renamed = {item["from"]: item["record"] for item in [*settled["created"], *settled["merged"]]}
+            wanted = {renamed.get(record, record) for record in wanted}
+        provisional = {str(item["record"]) for item in self.store.provisional_records(project.project_id)}
+        pending = self.store.pending_changes(project.project_id)
         by_record: dict[str, list[dict[str, Any]]] = {}
         for item in pending:
             record = str(item.get("record"))
-            if wanted is None or record in wanted:
+            if (wanted is None or record in wanted) and record not in provisional:
                 by_record.setdefault(record, []).append(item)
         summaries = self.browser.list_records(project.project_id, limit=ALL_RECORDS)
         conflicts = {item.record for item in summaries if item.conflict}
@@ -715,12 +753,17 @@ class DataEntryService:
         finally:
             self._return_to_dag(original_dag)
             stamp = datetime.now().astimezone().isoformat(timespec="minutes")
+            # Provisional records that got their REDCap name no longer exist under the old one.
+            gone = {item["from"] for key in ("created", "merged", "removed") for item in settled[key]}
             self._note_send_results(
                 project,
-                {item["record"]: {"reason": item.get("reason", "other"), "message": item["message"], "detail": item.get("detail", ""), "at": stamp} for item in failed},
-                sent_records,
+                {
+                    item["record"]: {"reason": item.get("reason", "other"), "message": item["message"], "detail": item.get("detail", ""), "at": stamp}
+                    for item in [*settled["failed"], *failed]
+                },
+                sent_records | gone,
             )
-        return {"sent": sent, "skippedConflicts": skipped, "failed": failed}
+        return {"sent": sent, "skippedConflicts": skipped, "failed": [*settled["failed"], *failed], "identity": settled}
 
     def _send_records(
         self,
@@ -763,6 +806,188 @@ class DataEntryService:
                 self._models.pop(record, None)
         return {"sent": sent, "skippedConflicts": skipped, "failed": failed, "sentRecords": sent_records}
 
+    # ---------- records opened offline ----------
+    def settle_provisional(self, project: Any, wanted: set[str] | None = None) -> dict[str, list[dict[str, Any]]]:
+        """Check records opened offline with the identity server.
+
+        * created: the server opened the record; the provisional one takes its name.
+        * merged: the patient already had a record the user can reach; the edits move
+          onto it, and values that differ from it wait there for the user's review.
+        * removed: the patient has a record in a group this user cannot see; the
+          provisional record is deleted and only the other record's number is reported.
+        * failed: still provisional, with the reason.
+        """
+        report: dict[str, list[dict[str, Any]]] = {"created": [], "merged": [], "removed": [], "failed": []}
+        waiting = [
+            item
+            for item in self.store.provisional_records(project.project_id)
+            if wanted is None or str(item["record"]) in wanted
+        ]
+        if not waiting:
+            return report
+        try:
+            device = self.identity.device(project, refresh=True)
+        except ServiceError as exc:
+            report["failed"].extend(self._provisional_failure(project, item, str(exc)) for item in waiting)
+            return report
+        current = []
+        for item in waiting:
+            if item["key_id"] != device.key_id:
+                message = "Kimlik sunucusunun anahtarı değişti. Bu geçici kaydı silip hastayı T.C. kimlik numarasıyla yeniden açın."
+                report["failed"].append(self._provisional_failure(project, item, message))
+            else:
+                current.append(item)
+        if not current:
+            return report
+        record_id_field = project_record_id_field(self.bundle(), self.runtime.app_config)
+        by_ref = {str(item["record"]): item for item in current}
+        original_dag = self.projects.active_dag_id(project)
+        try:
+            # First without creating: the answer needs no group switch.
+            answers: dict[str, dict[str, Any]] = {}
+            for batch in batched_items(current, IDENTITY_BATCH):
+                answers.update(self.identity.resolve(project, [{"ref": item["record"], "sealed": item["sealed"]} for item in batch], create=False))
+            to_create: dict[str | None, list[dict[str, Any]]] = {}
+            for ref, item in by_ref.items():
+                answer = answers.get(ref) or {"outcome": "error", "message": "Kimlik sunucusu bu kaydı yanıtlamadı."}
+                if answer.get("outcome") == OUTCOME_NONE:
+                    to_create.setdefault(item.get("dag_id") or None, []).append(item)
+                else:
+                    self._settle_one(project, item, answer, record_id_field, report)
+            # Then create, group by group: REDCap opens a record in the user's active group.
+            for dag_id, items in to_create.items():
+                if dag_id and dag_id != self.projects.active_dag_id():
+                    try:
+                        self.projects.switch_dag(dag_id)
+                    except ServiceError as exc:
+                        report["failed"].extend(self._provisional_failure(project, item, str(exc)) for item in items)
+                        continue
+                for batch in batched_items(items, IDENTITY_BATCH):
+                    created = self.identity.resolve(project, [{"ref": item["record"], "sealed": item["sealed"]} for item in batch], create=True)
+                    for item in batch:
+                        answer = created.get(str(item["record"])) or {"outcome": "error", "message": "Kimlik sunucusu bu kaydı yanıtlamadı."}
+                        self._settle_one(project, item, answer, record_id_field, report)
+        except IdentityRegistryError as exc:
+            done = {entry["from"] for key in ("created", "merged", "removed") for entry in report[key]} | {
+                entry["record"] for entry in report["failed"]
+            }
+            message = identity_service_error(exc).args[0]
+            report["failed"].extend(
+                self._provisional_failure(project, item, message) for ref, item in by_ref.items() if ref not in done
+            )
+        finally:
+            self._return_to_dag(original_dag)
+            with self._lock:
+                for ref in by_ref:
+                    self._models.pop(ref, None)
+                    self._extra_contexts.pop(ref, None)
+        return report
+
+    def _settle_one(
+        self,
+        project: Any,
+        item: dict[str, Any],
+        answer: dict[str, Any],
+        record_id_field: str | None,
+        report: dict[str, list[dict[str, Any]]],
+    ) -> None:
+        provisional = str(item["record"])
+        outcome = str(answer.get("outcome") or "")
+        record = str(answer.get("record") or "").strip()
+        keys = IdentityKeys(value=str(item["value"]), sealed=str(item["sealed"]), key_id=str(item["key_id"]))
+        if outcome == OUTCOME_CREATED and record:
+            self.store.rename_record(project.project_id, provisional, record, record_id_field=record_id_field)
+            self.identity.remember(project, record, keys)
+            report["created"].append({"from": provisional, "record": record})
+        elif outcome == OUTCOME_ACCESSIBLE and record:
+            if not self._record_is_local(project, record):
+                self._pull_records(project, [record])
+                dag_id = self._dag_id_of_group(project, answer.get("dag_group_id"))
+                if dag_id:
+                    self._remember_new_record_dag(project, record, dag_id)
+            differences = self.store.merge_record_into(
+                project.project_id, provisional, record, skip_fields=[record_id_field] if record_id_field else []
+            )
+            self.identity.remember(project, record, keys)
+            if differences:
+                self._add_merge_review(project, record, provisional, differences)
+            with self._lock:
+                self._models.pop(record, None)
+            report["merged"].append({"from": provisional, "record": record, "differences": len(differences)})
+        elif outcome == OUTCOME_INACCESSIBLE and record:
+            self.store.delete_record_locally(project.project_id, provisional)
+            report["removed"].append({"from": provisional, "record": record})
+        else:
+            report["failed"].append(self._provisional_failure(project, item, result_error_message(answer)))
+
+    def _provisional_failure(self, project: Any, item: dict[str, Any], message: str) -> dict[str, Any]:
+        self.store.note_provisional_error(project.project_id, str(item["record"]), message)
+        return {"record": str(item["record"]), "reason": "provisional", "message": message, "detail": ""}
+
+    # ---------- reviewing a merge ----------
+    # When a patient opened offline already had a record, the offline values that
+    # differ from that record's are held back until the user picks a value for each.
+    def merge_reviews(self) -> dict[str, dict[str, Any]]:
+        project = self.projects.current()
+        if project is None:
+            return {}
+        payload = self.store.load_metadata(project.project_id, MERGE_REVIEWS_CACHE_KEY)
+        return payload if isinstance(payload, dict) else {}
+
+    def _add_merge_review(self, project: Any, record: str, provisional: str, differences: list[dict[str, Any]]) -> None:
+        reviews = self.merge_reviews()
+        previous = reviews.get(record, {}).get("differences") or []
+        keys = {(d["event_id"], d["field_name"], d["repeat_instrument"], d["instance"]) for d in differences}
+        kept = [d for d in previous if (d["event_id"], d["field_name"], d["repeat_instrument"], d["instance"]) not in keys]
+        reviews[record] = {
+            "from": provisional,
+            "at": datetime.now().astimezone().isoformat(timespec="minutes"),
+            "differences": [*kept, *differences],
+        }
+        self.store.cache_metadata(project.project_id, MERGE_REVIEWS_CACHE_KEY, reviews)
+        self.store.mark_record_conflicts(project_id=project.project_id, records=[record])
+
+    def merge_review(self, record_id: str) -> dict[str, Any] | None:
+        """The values to review on a record, with field labels, or ``None``."""
+        review = self.merge_reviews().get(str(record_id))
+        if not review:
+            return None
+        fields = self._field_specs()
+        differences = []
+        for item in review.get("differences") or []:
+            label, server_text, local_text = describe_value_pair(fields, str(item["field_name"]), item.get("server"), item.get("local"))
+            differences.append({**item, "key": merge_key(item), "label": label, "serverText": server_text, "localText": local_text})
+        return {"from": review.get("from"), "at": review.get("at"), "differences": differences}
+
+    def resolve_merge(self, record_id: str, keep_server: list[str]) -> dict[str, Any]:
+        """Finish a merge review: ``keep_server`` lists the values that stay as in REDCap."""
+        project = self.projects.require_current()
+        record_id = str(record_id)
+        reviews = self.merge_reviews()
+        review = reviews.get(record_id)
+        if not review:
+            raise ServiceError("Bu kayıtta incelenecek birleştirme yok.", code="no_merge_review")
+        chosen = {str(key) for key in keep_server or []}
+        keys = [
+            (str(item["event_id"]), str(item["field_name"]), str(item["repeat_instrument"]), str(item["instance"]))
+            for item in review.get("differences") or []
+            if merge_key(item) in chosen
+        ]
+        undone = self.store.discard_field_changes(project.project_id, record_id, keys) if keys else 0
+        reviews.pop(record_id, None)
+        self.store.cache_metadata(project.project_id, MERGE_REVIEWS_CACHE_KEY, reviews)
+        self.store.mark_record_conflicts(project_id=project.project_id, records=[record_id], conflict=False)
+        with self._lock:
+            self._models.pop(record_id, None)
+        return {"keptServer": undone}
+
+    def _field_specs(self) -> dict[str, Any]:
+        try:
+            bundle = self.bundle()
+        except ServiceError:
+            return {}
+        return {field.field_name: field for fields in bundle.grouped_fields.values() for field in fields}
+
     # ---------- sync ----------
     def sync(self, progress: Callable[..., None] | None = None) -> dict[str, Any]:
         project = self.projects.require_current()
@@ -785,10 +1010,16 @@ class DataEntryService:
                 totals["values"] += report.values_updated
         finally:
             self._return_to_dag(original_dag)
+        # The patient index covers every group the user can reach, so one download is enough.
+        identity_error = None
+        try:
+            totals["identities"] = self.identity.refresh_index(project)
+        except ServiceError as exc:
+            identity_error = str(exc)
         stamp = datetime.now().astimezone().isoformat(timespec="minutes")
         self.store.cache_metadata(project.project_id, LAST_SYNC_CACHE_KEY, {"at": stamp})
         self.invalidate()
-        return {**totals, "lastSync": stamp}
+        return {**totals, "lastSync": stamp, "identityError": identity_error}
 
     def _sync_passes(self, project: Any) -> list[str | None]:
         """Groups to pull, one server pass each; ``None`` means the active group as it is."""
@@ -811,36 +1042,92 @@ class DataEntryService:
 
     # ---------- new record ----------
     def create_record(self, tc_identity_no: str, dag_id: str | None = None) -> dict[str, Any]:
-        """Open a record for a patient on the server (or find the existing one).
+        """Find or open the record of a patient by T.C. kimlik no.
 
-        The record is created in the chosen group, so the group is switched first.
+        A patient in this computer's index opens at once. Otherwise the server decides,
+        because the patient may have a record in a group this user cannot see: then
+        nothing is created and only that record's number is shown. Offline, a
+        provisional record is opened here and checked with the server on sending.
         """
         project = self.projects.require_current()
-        normalized = normalize_tc_identity_no(tc_identity_no)
-        if not normalized:
-            raise ServiceError("Geçerli bir T.C. kimlik numarası girin.", code="bad_tc")
-        original_dag = self.projects.active_dag_id(project)
+        keys = self.identity.keys_for(project, tc_identity_no)
+        local = self.identity.find_local(project, keys)
+        if local is not None:
+            return {"outcome": "existing", "id": local["record"], "created": False, "provisional": local["provisional"]}
         dag_id = str(dag_id) if dag_id else None
-        token = self.projects.token(project)
-        identity_config = load_identity_registry_config(self.runtime.app_config)
-        if not identity_config.api_url:
-            identity_config.api_url = project.api_url
         try:
-            if dag_id:
-                self.projects.switch_dag(dag_id)
+            found = self.identity.resolve_one(project, keys, create=False)
+        except IdentityRegistryError as exc:
+            if exc.offline:
+                return self._open_provisional(project, keys, dag_id)
+            raise identity_service_error(exc) from exc
+        if found.get("outcome") == OUTCOME_NONE:
+            # The record is created in the user's active group, so switch to the chosen one first.
+            original_dag = self.projects.active_dag_id(project)
             try:
-                result = self.identity_client_factory(identity_config, token).create_record_by_tc(normalized)
-            except Exception as exc:  # noqa: BLE001
-                raise ServiceError(f"Kayıt açılamadı: {exc}", code="create_failed") from exc
-        finally:
+                if dag_id:
+                    self.projects.switch_dag(dag_id)
+                found = self.identity.resolve_one(project, keys, create=True)
+            except IdentityRegistryError as exc:
+                raise identity_service_error(exc) from exc
+            finally:
+                if dag_id:
+                    self._return_to_dag(original_dag)
+        return self._resolved_record(project, keys, found)
+
+    def _resolved_record(self, project: Any, keys: IdentityKeys, result: dict[str, Any]) -> dict[str, Any]:
+        outcome = str(result.get("outcome") or "")
+        record = str(result.get("record") or "").strip()
+        if outcome == OUTCOME_INACCESSIBLE and record:
+            return {"outcome": "inaccessible", "id": None, "record": record, "created": False}
+        if outcome not in (OUTCOME_CREATED, OUTCOME_ACCESSIBLE) or not record:
+            raise ServiceError(result_error_message(result), code=str(result.get("error") or "create_failed"))
+        self.identity.remember(project, record, keys)
+        self.store.set_record_dag(project.project_id, record, None)
+        dag_id = self._dag_id_of_group(project, result.get("dag_group_id"))
+        if outcome == OUTCOME_CREATED:
             if dag_id:
-                self._return_to_dag(original_dag)
-        record_id = str(result.record_id or "").strip()
-        if not record_id:
-            raise ServiceError("Kayıt açılamadı: sunucu kayıt numarası döndürmedi.", code="create_failed")
-        if result.created and dag_id:
-            self._remember_new_record_dag(project, record_id, dag_id)
-        return {"id": record_id, "created": bool(result.created), "tcMasked": mask_tc_identity(normalized)}
+                self._remember_new_record_dag(project, record, dag_id)
+            return {"outcome": "created", "id": record, "created": True}
+        if not self._record_is_local(project, record):
+            self._pull_records(project, [record])
+            if dag_id:
+                self._remember_new_record_dag(project, record, dag_id)
+        return {"outcome": "existing", "id": record, "created": False}
+
+    def _open_provisional(self, project: Any, keys: IdentityKeys, dag_id: str | None) -> dict[str, Any]:
+        """A record that exists only here until the server has checked the patient."""
+        known = {item.record for item in self.browser.list_records(project.project_id, limit=ALL_RECORDS)}
+        record = new_provisional_record_id(known)
+        dag_id = dag_id or self.projects.active_dag_id(project)
+        self.store.add_provisional_record(
+            project.project_id, record, value=keys.value, sealed=keys.sealed, key_id=keys.key_id, dag_id=dag_id
+        )
+        if dag_id:
+            self._remember_new_record_dag(project, record, dag_id)
+        return {"outcome": "provisional", "id": record, "created": True, "provisional": True}
+
+    def _record_is_local(self, project: Any, record: str) -> bool:
+        return bool(self.browser.list_records(project.project_id, records={str(record)}, limit=1))
+
+    def _pull_records(self, project: Any, records: list[str]) -> None:
+        """Fetch a few records the user can reach but has not synced yet."""
+        token = self.projects.token(project)
+        config = load_data_entry_sync_config(self.runtime.app_config, api_url=project.api_url)
+        try:
+            DataEntrySyncService(self.store, self.sync_client_factory(config, token)).pull_records(records)
+        except Exception as exc:  # noqa: BLE001 - the record opens empty and arrives with the next sync
+            logging.warning("Pulling a matched record failed: %s", type(exc).__name__)
+
+    @staticmethod
+    def _dag_id_of_group(project: Any, group_id: Any) -> str | None:
+        """The group option of a REDCap group id from the identity server."""
+        if group_id in (None, "", 0, "0"):
+            return None
+        for option in dag_options(project):
+            if not option.get("no_assignment") and str(option.get("data_access_group_id") or "") == str(group_id):
+                return dag_option_id(option)
+        return None
 
     def _remember_new_record_dag(self, project: Any, record_id: str, dag_id: str) -> None:
         """Tag a new record with its group locally and keep that group in view."""
@@ -889,6 +1176,35 @@ class DataEntryService:
                 label = " ".join(f"{name or option['label']} {option.get('next_instance') or ''}".split())
                 return {"key": section.context_key, "label": label}
         raise ServiceError("Yeni tekrar oluşturulamadı.", code="no_repeat")
+
+
+def describe_value_pair(fields: dict[str, Any], field_name: str, server: Any, local: Any) -> tuple[str, str, str]:
+    """A field's label and two of its stored values as the user reads them (choice labels)."""
+    base, _, code = field_name.partition("___")
+    spec = fields.get(base)
+    label = str(getattr(spec, "field_label", "") or base) if spec else field_name
+    choices = {str(choice.code): str(choice.label) for choice in getattr(spec, "choices_options", None) or []}
+    if code:
+        # One box of a checkbox field: "1" ticked, "0" not.
+        label = f"{label}: {choices.get(code, code)}"
+        return label, *("İşaretli" if str(value) == "1" else "İşaretsiz" for value in (server, local))
+    return label, *(choices.get(str(value), str(value if value is not None else "")) for value in (server, local))
+
+
+def merge_key(item: dict[str, Any]) -> str:
+    return "|".join(str(item.get(part) or "") for part in ("event_id", "field_name", "repeat_instrument", "instance"))
+
+
+def batched_items(items: list[Any], size: int) -> list[list[Any]]:
+    return [items[index : index + size] for index in range(0, len(items), size)]
+
+
+def new_provisional_record_id(taken: set[str]) -> str:
+    """A local name for a record the server has not created yet ("G" for geçici)."""
+    while True:
+        record = PROVISIONAL_PREFIX + secrets.token_hex(3).upper()
+        if record not in taken:
+            return record
 
 
 def store_path_for(app_home: str | Path) -> Path:

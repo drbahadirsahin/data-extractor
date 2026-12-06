@@ -1108,7 +1108,7 @@ class ClinicalHomePage:
                         UNION
                         SELECT project_id, record FROM redcap_data_values WHERE project_id = ?
                         UNION
-                        SELECT project_id, record FROM identity_hash_map WHERE project_id = ?
+                        SELECT project_id, record FROM provisional_records WHERE project_id = ?
                     )
                     SELECT COUNT(*) AS count FROM records
                     """,

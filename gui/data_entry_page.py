@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 import json
 import logging
 from pathlib import Path
@@ -8,7 +9,7 @@ from typing import Any, Callable
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 
-from data_entry_browser import DataEntryRecordBrowser, RecordDetail
+from data_entry_browser import DataEntryRecordBrowser
 from data_entry_form_changes import apply_form_changes
 from data_entry_form_model import DESCRIPTION_EDITOR, READONLY_EDITOR, build_form_render_model, metadata_optional_text
 from data_entry_store import DataEntryStore
@@ -17,13 +18,14 @@ from data_entry_sync_service import DataEntrySyncService
 from gui.data_entry_form import DataEntryFormWidget
 from gui.extraction_worker import PendingPatientJob, PatientQueueExtractionWorker
 from gui.i18n import tr
-from identity_registry_client import IdentityRegistryClient, load_identity_registry_config
+from identity_registry_client import IdentityRegistryClient
 from llm_provider import merge_llm_settings
 from redcap_client import RedcapClient
 from dynamic_sql import DynamicSqlError, DynamicSqlEvaluator
 from release_profile import show_model_settings
+from services.identity import PatientIdentity
 from settings_store import RedcapProjectToken
-from submission_service import normalize_tc_identity_no
+from identity_crypto import valid_tc_or_none as normalize_tc_identity_no
 from workspace_flow import WorkspaceBundle, ensure_server_metadata_in_config, load_workspace_bundle
 from services.data_entry import (  # noqa: F401 - re-exported for the classic GUI and tests
     active_project_dag_identifiers,
@@ -61,12 +63,23 @@ class DataEntrySyncWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, *, store_path: Path, api_url: str, api_token: str, app_config: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        *,
+        store_path: Path,
+        api_url: str,
+        api_token: str,
+        app_config: dict[str, Any],
+        runtime: Any = None,
+        project: Any = None,
+    ) -> None:
         super().__init__()
         self.store_path = store_path
         self.api_url = api_url
         self.api_token = api_token
         self.app_config = app_config
+        self.runtime = runtime
+        self.project = project
 
     @Slot()
     def run(self) -> None:
@@ -78,6 +91,12 @@ class DataEntrySyncWorker(QObject):
         except Exception as exc:
             self.failed.emit(str(exc))
             return
+        if self.runtime is not None and self.project is not None:
+            try:
+                identities = PatientIdentity(self.runtime, store, lambda _project: self.api_token).refresh_index(self.project)
+                report = replace(report, identity_records=identities)
+            except Exception as exc:  # noqa: BLE001 - the data itself was synced
+                logging.warning("Identity index refresh failed: %s", exc)
         self.finished.emit(report)
 
 
@@ -128,6 +147,9 @@ class DataEntryAIFillBridge(QObject):
 
 
 class ClinicalDataEntryPage:
+    # How the identity server is reached; tests put a fake server here.
+    identity_client_factory: Callable[..., Any] = IdentityRegistryClient
+
     def __init__(self, runtime: Any, *, change_dag: Callable[[dict[str, Any]], None] | None = None) -> None:
         from PySide6.QtWidgets import (
             QComboBox,
@@ -630,22 +652,25 @@ class ClinicalDataEntryPage:
             self.status_label.setText(tr("data_entry_missing_token", self.language))
             return
         try:
-            identity_config = load_identity_registry_config(self.runtime.app_config)
-            if not identity_config.api_url:
-                identity_config.api_url = project.api_url
-            identity_client = IdentityRegistryClient(identity_config, token)
-            create_result = identity_client.create_record_by_tc(normalized_tc)
+            # The same rules as the new interface: local index, then the identity server,
+            # or a provisional record when the server cannot be reached.
+            from services.data_entry_service import DataEntryService
+
+            result = DataEntryService(self.runtime, identity_client_factory=self.identity_client_factory).create_record(normalized_tc)
         except Exception as exc:
             self.status_label.setText(tr("data_entry_new_record_create_failed", self.language, error=str(exc)))
             return
-        record_id = str(create_result.record_id or "").strip()
+        if result.get("outcome") == "inaccessible":
+            self.status_label.setText(tr("data_entry_new_record_inaccessible", self.language, record=result.get("record") or "-"))
+            return
+        record_id = str(result.get("id") or "").strip()
         if not record_id:
             self.status_label.setText(tr("data_entry_new_record_create_failed", self.language, error="record_id missing"))
             return
-        detail = RecordDetail(
-            project_id=project.project_id,
-            record=record_id,
-            dag_unique_name=project.data_access_group_unique_name,
+        detail = self.browser.get_record_detail(project.project_id, record_id)
+        detail = replace(
+            detail,
+            dag_unique_name=detail.dag_unique_name or project.data_access_group_unique_name,
             dirty=True,
         )
         self.extra_repeat_contexts = {}
@@ -678,7 +703,7 @@ class ClinicalDataEntryPage:
                 "data_entry_new_record_ready",
                 self.language,
                 record=record_id,
-                tc=mask_tc_identity(normalized_tc),
+                tc=mask_tc_identity(normalized_tc) + (" · " + tr("data_entry_record_provisional", self.language) if result.get("provisional") else ""),
             )
         )
 
@@ -1066,7 +1091,7 @@ class ClinicalDataEntryPage:
                 prefix=sync_config.prefix,
                 manifest=sync_config.manifest_action,
                 data=sync_config.record_data_action,
-                hashes=sync_config.identity_hash_action,
+                hashes="get-identity-index",
             ),
             tone="running",
         )
@@ -1076,6 +1101,8 @@ class ClinicalDataEntryPage:
             api_url=project.api_url,
             api_token=token,
             app_config=self.runtime.app_config,
+            runtime=self.runtime,
+            project=project,
         )
         worker.moveToThread(thread)
         self._sync_thread = thread
@@ -1099,7 +1126,7 @@ class ClinicalDataEntryPage:
             len(getattr(report, "pulled_records", []) or []),
             len(getattr(report, "conflict_records", []) or []),
             getattr(report, "values_updated", 0),
-            getattr(report, "identity_hashes_updated", 0),
+            getattr(report, "identity_records", 0),
         )
         self.set_activity(
             tr("data_entry_activity_sync_done_title", self.language),
@@ -1110,7 +1137,7 @@ class ClinicalDataEntryPage:
                 pulled=len(getattr(report, "pulled_records", []) or []),
                 conflicts=len(getattr(report, "conflict_records", []) or []),
                 values=getattr(report, "values_updated", 0),
-                hashes=getattr(report, "identity_hashes_updated", 0),
+                hashes=getattr(report, "identity_records", 0) or 0,
             ),
             tone="success",
         )

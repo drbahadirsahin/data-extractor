@@ -201,6 +201,7 @@ const RAW = [
   ["17-12", "EM PO", 1963, "marmara", 3, "synced", "30.10.2026"],
   ["17-13", "HÜ ÇA", 1959, "altunizade", 8, "synced", "22.10.2026"],
   ["17-14", "CE AK", 1964, "marmara", 0, "synced", "Bugün 10:12"],
+  ["G-4F7A2C", "", "", "marmara", 1, "pending", "Bugün 10:30", 3],
 ];
 
 export const RECORDS = RAW.map(([id, initials, birthYear, dag, done, state, updated, pending = 0]) => ({ id, initials, birthYear, dag, done, state, updated, pending }));
@@ -212,6 +213,23 @@ Object.assign(RECORDS.find((r) => r.id === "17-8"), {
     reason: "fields",
     message: "Değiştirdiğiniz alanlardan bazıları REDCap projesinde artık yok; formlar sunucuda değişmiş olabilir. Projeyi Ayarlar'dan yeniden bağlayıp form tanımlarını yenileyin.",
     detail: "The following fields were not found in the project as real data fields: izlem_ped",
+  },
+});
+
+// A record opened offline, waiting for the identity server.
+Object.assign(RECORDS.find((r) => r.id === "G-4F7A2C"), { provisional: true });
+
+// A record that took over values entered offline; two of them differ from REDCap's.
+Object.assign(RECORDS.find((r) => r.id === "17-5"), {
+  state: "review",
+  pending: 2,
+  mergeReview: {
+    from: "G-91B0D3",
+    at: "Bugün 10:05",
+    differences: [
+      { key: "basvuru||kilo|1", field_name: "kilo", instance: "1", label: "Kilo (kg)", server: "78", local: "81", serverText: "78", localText: "81" },
+      { key: "basvuru||sigara|1", field_name: "sigara", instance: "1", label: "Sigara kullanımı", server: "0", local: "1", serverText: "Hayır", localText: "Evet" },
+    ],
   },
 });
 

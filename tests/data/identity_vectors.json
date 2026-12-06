@@ -1,0 +1,52 @@
+{
+    "comment": "Identity scheme test vectors. The master key is public and for tests only.",
+    "master_key": "jtDThtiNZNd4iicb/vUQ8YkIGvLLdR7QWUgFLp0qlEo=",
+    "hash_profile": {
+        "version": 1,
+        "alg": "argon2id13",
+        "opslimit": 3,
+        "memlimit": 67108864,
+        "salt": "nGq7p7TLv1Od7kcxRXCUMw==",
+        "length": 32
+    },
+    "key_id": "85b24137e2b81443",
+    "box_public_key": "Zj9VGN0uyqzk5coS5bXSM0GzIwR4AcylbQDvVb6CDHc=",
+    "device": {
+        "device_id": "0123456789abcdef0123456789abcdef",
+        "device_key": "uM4M4Ay0Q+hv1FQWUjRyV0VaUKvOK7JYjVbAw5OpqmM="
+    },
+    "cases": [
+        {
+            "tc": "10000000146",
+            "x": "63d9798d045e79e2553920731f612dcb210ae76b6340daaaf23377ea1bf9209f",
+            "lookup": "442e9c8f136408374dc8d6141c94949c4f3ce9580db0c0edebee2465d34ba0ac",
+            "device_v": "f96be075e2fddaa983735072d4ab1cad50074262d51d1fbbf14a12aa54fc9faf"
+        },
+        {
+            "tc": "12345678950",
+            "x": "c9abc9816f91498b274b144dd3ff22a5da868a3fb6bf6f512c0e5aee09aec9d6",
+            "lookup": "4ce7ab125739ec592944adac1dac748cba3fdb94824ae24250ccf25e42b52b5e",
+            "device_v": "db796bb5483d3f37bd91c5342efb193450fd6b12a0428270423f8e945da779c7"
+        },
+        {
+            "tc": "98765432150",
+            "x": "5d477a6eba62a7adf1380a6559a20b0345e95687ac5ad70d38a11e2dd5999037",
+            "lookup": "e61241bed2dd4cec5ca4b52afcc78972eaaadcec6ce42d0eb964a8867fdbf452",
+            "device_v": "89627c007ea989b7bee4ab6eed026869e1d8bde8be4c193b940b022257413709"
+        }
+    ],
+    "formatted_tc": {
+        "input": " 100 0000-0146 ",
+        "x": "63d9798d045e79e2553920731f612dcb210ae76b6340daaaf23377ea1bf9209f"
+    },
+    "escrow_of_first_case": "VlynI0WuZT1DeBzTLahpy3i/nihmG0y+lxG6VXdCmwKKymmLbM8C1zmN31Wr/MT0d1L+FTrOmPjIjqWKi7hTGfkKIpbEQOim",
+    "sealed_first_case": "X1vjQ7HRjC6Tnc3ivGPowZycKsEVPRlqt+hTx/qWDXRjevvliEWVVQK0zT58TqBvzvmxuPoqO+1twczC7ze8FeIEolybtJnlSoSUgn/3tmw=",
+    "invalid_tc": [
+        "",
+        "1234567890",
+        "123456789012",
+        "01234567890",
+        "12345678951",
+        "abcdefghijk"
+    ]
+}

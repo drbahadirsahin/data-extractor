@@ -24,6 +24,7 @@ from gui.data_entry_page import (
 from data_entry_form_model import FormFieldModel, FormRenderModel, FormSectionModel
 from project_config import ProjectConfig
 from settings_store import AppSettings, RedcapProjectToken
+from tests.identity_fakes import FakeIdentityServer
 
 
 def get_qapplication():
@@ -36,17 +37,14 @@ class FakeSecretsStore:
     def __init__(self, values=None):
         self.values = values or {}
 
-    def get(self, key):
-        return self.values.get(key)
+    def get(self, key, default=None):
+        return self.values.get(key, default)
 
+    def set(self, key, value):
+        self.values[key] = value
 
-class FakeIdentityRegistryClient:
-    def __init__(self, config, api_token):
-        self.config = config
-        self.api_token = api_token
-
-    def create_record_by_tc(self, tc_identity_no: str):
-        return SimpleNamespace(record_id="9001", created=True, raw={})
+    def delete(self, key):
+        self.values.pop(key, None)
 
 
 class FakeRedcapClient:
@@ -469,9 +467,9 @@ class GuiDataEntryPageTests(unittest.TestCase):
             store.initialize()
             runtime = build_runtime(app_home, config_path)
             page = ClinicalDataEntryPage(runtime)
+            page.identity_client_factory = FakeIdentityServer().factory
 
-            with patch("gui.data_entry_page.IdentityRegistryClient", FakeIdentityRegistryClient):
-                page.open_new_record("19226637242")
+            page.open_new_record("19226637242")
 
             self.assertIsNotNone(page.current_model)
             self.assertEqual(page.current_model.record, "9001")
@@ -510,9 +508,9 @@ class GuiDataEntryPageTests(unittest.TestCase):
                 project.data_access_group_unique_name = option["data_access_group_unique_name"]
 
             page = ClinicalDataEntryPage(runtime, change_dag=change_dag)
+            page.identity_client_factory = FakeIdentityServer().factory
 
-            with patch("gui.data_entry_page.IdentityRegistryClient", FakeIdentityRegistryClient):
-                page.open_new_record("19226637242", dag_option=target_dag)
+            page.open_new_record("19226637242", dag_option=target_dag)
 
             self.assertEqual(project.data_access_group_unique_name, "pendik")
             self.assertIsNotNone(page.current_model)

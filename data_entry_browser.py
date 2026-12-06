@@ -23,6 +23,7 @@ class RecordSummary:
     conflict: bool = False
     value_count: int = 0
     identity_hash_count: int = 0
+    provisional: bool = False
     pending_change_count: int = 0
 
 
@@ -91,7 +92,10 @@ class DataEntryRecordBrowser:
         limit: int = 100,
         offset: int = 0,
         records: Iterable[str] | None = None,
+        identity_value: str | None = None,
     ) -> list[RecordSummary]:
+        """Records of a project. ``identity_value`` (this device's index value of a T.C.
+        number) narrows the list to that person's record and replaces ``search``."""
         self.store.initialize()
         project_id = str(project_id)
         params: list[Any] = [project_id, project_id, project_id, project_id]
@@ -116,20 +120,25 @@ class DataEntryRecordBrowser:
                           AND value_rows.record = records.record
                           AND value_rows.dag_unique_name IS NOT NULL
                         LIMIT 1
-                    ),
-                    (
-                        SELECT hash_rows.dag_unique_name
-                        FROM identity_hash_map hash_rows
-                        WHERE hash_rows.project_id = records.project_id
-                          AND hash_rows.record = records.record
-                          AND hash_rows.dag_unique_name IS NOT NULL
-                        LIMIT 1
                     )
                 ) IN ({placeholders})
                 """
             )
             params.extend(dag_filter_values)
-        if search:
+        if identity_value:
+            # A T.C. number was searched: only the record of that person, by this device's index.
+            filters.append(
+                """
+                (
+                    EXISTS (SELECT 1 FROM identity_index found WHERE found.project_id = records.project_id
+                            AND found.record = records.record AND found.value = ?)
+                    OR EXISTS (SELECT 1 FROM provisional_records found WHERE found.project_id = records.project_id
+                               AND found.record = records.record AND found.value = ?)
+                )
+                """
+            )
+            params.extend([identity_value, identity_value])
+        elif search:
             pattern = f"%{search}%"
             filters.append(
                 """
@@ -142,17 +151,10 @@ class DataEntryRecordBrowser:
                           AND search_values.record = records.record
                           AND search_values.value LIKE ?
                     )
-                    OR EXISTS (
-                        SELECT 1
-                        FROM identity_hash_map search_hashes
-                        WHERE search_hashes.project_id = records.project_id
-                          AND search_hashes.record = records.record
-                          AND search_hashes.tc_hash LIKE ?
-                    )
                 )
                 """
             )
-            params.extend([pattern, pattern, pattern])
+            params.extend([pattern, pattern])
         params.extend([max(1, int(limit)), max(0, int(offset))])
         query = f"""
             WITH records AS (
@@ -160,7 +162,7 @@ class DataEntryRecordBrowser:
                 UNION
                 SELECT project_id, record FROM redcap_data_values WHERE project_id = ?
                 UNION
-                SELECT project_id, record FROM identity_hash_map WHERE project_id = ?
+                SELECT project_id, record FROM provisional_records WHERE project_id = ?
             )
             SELECT
                 records.project_id,
@@ -173,14 +175,6 @@ class DataEntryRecordBrowser:
                         WHERE value_rows.project_id = records.project_id
                           AND value_rows.record = records.record
                           AND value_rows.dag_unique_name IS NOT NULL
-                        LIMIT 1
-                    ),
-                    (
-                        SELECT hash_rows.dag_unique_name
-                        FROM identity_hash_map hash_rows
-                        WHERE hash_rows.project_id = records.project_id
-                          AND hash_rows.record = records.record
-                          AND hash_rows.dag_unique_name IS NOT NULL
                         LIMIT 1
                     )
                 ) AS dag_unique_name,
@@ -197,10 +191,14 @@ class DataEntryRecordBrowser:
                 ) AS value_count,
                 (
                     SELECT COUNT(*)
-                    FROM identity_hash_map hash_rows
+                    FROM identity_index hash_rows
                     WHERE hash_rows.project_id = records.project_id
                       AND hash_rows.record = records.record
                 ) AS identity_hash_count,
+                EXISTS (
+                    SELECT 1 FROM provisional_records waiting
+                    WHERE waiting.project_id = records.project_id AND waiting.record = records.record
+                ) AS provisional,
                 (
                     SELECT COUNT(*)
                     FROM pending_changes pending
@@ -231,6 +229,7 @@ class DataEntryRecordBrowser:
                 conflict=bool(row["conflict"]),
                 value_count=int(row["value_count"] or 0),
                 identity_hash_count=int(row["identity_hash_count"] or 0),
+                provisional=bool(row["provisional"]),
                 pending_change_count=int(row["pending_change_count"] or 0),
             )
             for row in rows
@@ -302,12 +301,11 @@ class DataEntryRecordBrowser:
             ).fetchone()
             hash_rows = db.execute(
                 """
-                SELECT tc_hash
-                FROM identity_hash_map
-                WHERE project_id = ? AND record = ?
-                ORDER BY tc_hash
+                SELECT value FROM identity_index WHERE project_id = ? AND record = ?
+                UNION ALL
+                SELECT value FROM provisional_records WHERE project_id = ? AND record = ?
                 """,
-                (project_id, record),
+                (project_id, record, project_id, record),
             ).fetchall()
         return RecordDetail(
             project_id=project_id,
@@ -318,7 +316,7 @@ class DataEntryRecordBrowser:
             last_synced_at=optional_text(state["last_synced_at"]) if state is not None else None,
             dirty=bool(state["dirty"]) if state is not None else False,
             conflict=bool(state["conflict"]) if state is not None else False,
-            identity_hashes=[str(row["tc_hash"]) for row in hash_rows],
+            identity_hashes=[str(row["value"]) for row in hash_rows],
             pending_changes=[
                 item
                 for item in self.store.pending_changes(project_id)

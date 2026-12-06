@@ -1,13 +1,9 @@
 import { html, useState, useEffect } from "../lib.js";
 import { icon } from "../icons.js";
-import { api, data as D } from "../api.js";
+import { api } from "../api.js";
 import { S, useStore, toast, openModal, closeModal, go, bump, set } from "../store.js";
-import { Steps, Seg, DropZone, FileList, Modal, Combo, confirmBox, errorText, displayValue, hasVal, tcValid, maskTc, norm, editRules, ruleSummary } from "../ui.js";
+import { Steps, Seg, FileList, Modal, Combo, confirmBox, errorText, displayValue, hasVal, tcValid, maskTc, norm, editRules, ruleSummary } from "../ui.js";
 
-const FIELD_INDEX = Object.fromEntries(D.allFields().map((f) => [f.name, f]));
-const fieldLabel = (name) => FIELD_INDEX[name]?.label || name;
-const formLabel = (name) => D.FORMS[name]?.label || name;
-const TOTAL_FIELDS = D.allFields().filter((f) => !["calc", "readonly"].includes(f.type)).length;
 
 // One name for a queued patient everywhere in the flow.
 function patientName(p) {
@@ -24,88 +20,194 @@ function idLine(p) {
   return "T.C. kimlik numarası gönderimde sorulacak";
 }
 
+// A patient waiting in the scan list.
+const queueLine = (q) => (q.mode === "new" ? "Yeni hasta · T.C. numarası belgelerde aranır" : idLine(q));
+
 // ================= Document import =================
+// Kept outside the component so leaving the screen keeps the list, the choice of fields
+// and a running scan (Python carries on; its progress lands here).
+const Dc = () => S.documents || {};
+const dpatch = (p) => set({ documents: { ...Dc(), ...p } });
+let scanJob = null;
+
+// Before an import replaces results nobody has sent yet, ask.
+export async function confirmReplaceReview() {
+  const pending = await api.reviewState().catch(() => null);
+  if (!pending || !pending.patients.length) return true;
+  const kind = pending.source === "excel" ? "Excel" : "belge";
+  const answer = await confirmBox({
+    title: "Gönderilmemiş sonuçlar var",
+    body: `${kind === "Excel" ? "Excel'den" : "Belgelerden"} aktarılan ${pending.patients.length} hastanın sonuçları henüz REDCap'e gönderilmedi. Yeni aktarım bu listeyi ve düzeltmelerinizi silecek.`,
+    ok: "Sil ve devam et",
+    tone: "danger",
+  });
+  return answer === "ok";
+}
+
+const scopeCountOf = (info, scope) => (scope.mode === "all" ? info.forms.reduce((n, f) => n + f.fields.length, 0) : scope.fields.length);
+
 export function DocumentsView() {
-  const [step, setStep] = useState(0);
-  const [queue, setQueue] = useState(D.SAMPLE_QUEUE);
-  const [scope, setScope] = useState({ mode: "custom", fields: new Set(["hasta_dogum_tarihi", "hasta_yasadigi_sehir", ...D.fieldsOf("tani_lab").map((f) => f.name), ...D.fieldsOf("mr").map((f) => f.name), ...D.fieldsOf("biyopsi").map((f) => f.name), "tedavi_tipi", ...D.fieldsOf("onkolojik_izlem").map((f) => f.name), ...D.fieldsOf("fonksiyonel_izlem").map((f) => f.name)]) });
-  const [scan, setScan] = useState(null);
-  const [review, setReview] = useState(null);
+  const s = useStore();
+  const d = Dc();
+  const projectId = s.session?.project?.id;
+
+  useEffect(() => {
+    if (d.project !== projectId) {
+      dpatch({ project: projectId, queue: [], scope: null, step: 0, scan: null, review: null, summary: null, done: false });
+      api.reviewState().then((review) => review && review.source === "documents" && dpatch({ review }), () => {});
+    }
+    if (!projectId) return;
+    dpatch({ failed: null });
+    // Instructions may have changed in Settings: read them again on every visit.
+    api.documentsState().then((info) => dpatch({ info, scope: Dc().scope || info.selection }), (err) => dpatch({ failed: errorText(err) }));
+  }, [projectId]);
+
+  const info = d.info;
+  const queue = d.queue || [];
+  const scope = d.scope || { mode: "all", fields: [] };
+  const setReview = (fn) => {
+    const next = typeof fn === "function" ? fn(Dc().review) : fn;
+    dpatch(next ? { review: next } : { review: null, summary: null, step: 0, done: !!Dc().review });
+  };
+  const restart = () => dpatch({ review: null, summary: null, step: 0, done: false, queue: Dc().queue || [] });
 
   const startScan = async () => {
-    setStep(2);
-    setScan({ patient: 0, doc: 0, total: queue.length });
-    const out = await api.scan(queue, (patient, doc, total) => setScan({ patient, doc, total }));
-    setReview(out);
-    setScan(null);
-    setStep(3);
-    toast("Tarama tamamlandı. Sonuçları kontrol edip onaylayın.", "ok");
+    if (!(await confirmReplaceReview())) return;
+    const list = Dc().queue || [];
+    const sc = Dc().scope || scope;
+    dpatch({ step: 2, scan: { patient: 0, doc: 0, total: list.length }, stopping: false, done: false });
+    scanJob = api.scanDocuments(
+      list.map((q) => ({ label: q.label, mode: q.mode, idType: q.idType, identifier: q.identifier, docs: q.docs.map((x) => ({ path: x.path })) })),
+      { mode: sc.mode, fields: sc.fields },
+      (patient, doc, total) => dpatch({ scan: { patient, doc, total } }),
+    );
+    try {
+      const out = await scanJob;
+      const remaining = list.slice(out.processed);
+      const summary = { scanned: out.scanned, total: out.total, skipped: out.skipped, stopped: out.stopped, error: out.error, remaining: remaining.length };
+      if (out.review) {
+        dpatch({ review: out.review, summary, step: 3, scan: null, queue: remaining });
+        toast(out.stopped ? "Tarama tamamlanmadan durdu; taranan hastaları inceleyebilirsiniz." : "Tarama tamamlandı. Sonuçları kontrol edip onaylayın.", out.stopped ? "warn" : "ok");
+      } else {
+        dpatch({ step: 1, scan: null, summary: null, queue: remaining.length ? remaining : list });
+        toast(out.error || (out.stopped === "cancelled" ? "Tarama durduruldu." : out.skipped.length ? "Belgelerin hiçbiri okunamadı: " + out.skipped[0].error : "Taramadan sonuç çıkmadı."), out.error ? "danger" : "warn");
+      }
+    } catch (err) {
+      dpatch({ step: 1, scan: null });
+      toast(errorText(err), "danger");
+    }
+    scanJob = null;
   };
-  const restart = () => { setReview(null); setStep(0); };
+  const stop = () => {
+    if (!scanJob) return;
+    scanJob.cancel();
+    dpatch({ stopping: true });
+  };
 
   const labels = ["Hastalar ve belgeler", "Çıkarılacak bilgiler", "Tarama", "İnceleme ve gönderim"];
-  const scopeCount = scope.mode === "all" ? TOTAL_FIELDS : scope.fields.size;
+  let step = d.review ? 3 : d.done ? 3 : d.step || 0;
   let body, bar;
-  if (step === 0) {
-    body = html`<${QueueStep} queue=${queue} setQueue=${setQueue} />`;
-    bar = html`<span class="ab-status">${queue.length} hasta, ${queue.reduce((n, q) => n + q.docs.length, 0)} belge taranmaya hazır.</span>
-      <button class="btn primary" disabled=${!queue.length} onClick=${() => setStep(1)}>Devam: bilgileri seçin ${icon("arrowRight")}</button>`;
-  } else if (step === 1) {
-    body = html`<${ScopeStep} scope=${scope} setScope=${setScope} />`;
-    bar = html`<button class="btn ghost" onClick=${() => setStep(0)}>${icon("arrowLeft")} Geri</button>
-      <span class="ab-status">${scopeCount} alan aranacak.</span>
-      <button class="btn primary" disabled=${!scopeCount} onClick=${startScan}>${icon("sparkle")} Taramayı başlat</button>`;
-  } else if (step === 2) {
-    body = html`<${ScanStep} queue=${queue} scan=${scan} />`;
-    bar = html`<span class="ab-status"><span class="spin"></span> Tarama sürüyor. Bu sırada uygulamanın diğer bölümlerini kullanabilirsiniz.</span>
-      <button class="btn" onClick=${() => { setScan(null); setStep(1); toast("Tarama durduruldu.", "warn"); }}>Durdur</button>`;
-  } else if (review) {
-    body = html`<${Review} review=${review} setReview=${setReview} />`;
-    bar = html`<${ReviewBar} review=${review} setReview=${setReview} onRestart=${restart} />`;
-  } else {
+  if (!projectId) {
+    body = html`<section class="panel"><div class="panel-b muted">Önce Ayarlar'dan bir REDCap projesi bağlayın.</div></section>`;
+  } else if (d.failed) {
+    body = html`<div class="notice danger">${icon("alert")}<div class="txt"><span>${d.failed}</span></div></div>`;
+  } else if (!info) {
+    body = html`<section class="panel"><div class="panel-b muted">Yükleniyor…</div></section>`;
+  } else if (d.review) {
+    body = html`${d.summary && html`<${ScanSummary} summary=${d.summary} onClose=${() => dpatch({ summary: null })} />`}
+      <${Review} key=${d.review.patients[0]?.id} review=${d.review} setReview=${setReview} />`;
+    bar = html`<${ReviewBar} review=${d.review} setReview=${setReview} onRestart=${restart} />`;
+  } else if (d.done) {
     body = html`<${AllSent} onRestart=${restart} />`;
+    bar = html`<span class="ab-status">Onaylanan hastaların hepsi gönderildi.</span>`;
+  } else if (step === 2) {
+    body = html`<${ScanStep} queue=${queue} scan=${d.scan} />`;
+    bar = html`<span class="ab-status"><span class="spin"></span> ${d.stopping ? "Durduruluyor; o anki belge bitince tarama duracak…" : "Tarama sürüyor. Bu sırada uygulamanın diğer bölümlerini kullanabilirsiniz."}</span>
+      <button class="btn" disabled=${d.stopping || !scanJob} onClick=${stop}>Durdur</button>`;
+  } else if (step === 1) {
+    const count = scopeCountOf(info, scope);
+    body = html`${!info.aiReady && html`<${AiMissing} message=${info.aiMessage} />`}<${ScopeStep} info=${info} scope=${scope} setScope=${(next) => dpatch({ scope: next })} />`;
+    bar = html`<button class="btn ghost" onClick=${() => dpatch({ step: 0 })}>${icon("arrowLeft")} Geri</button>
+      <span class="ab-status">${count} alan aranacak.</span>
+      <button class="btn primary" disabled=${!count || !info.aiReady} onClick=${startScan}>${icon("sparkle")} Taramayı başlat</button>`;
+  } else {
+    body = html`${!info.aiReady && html`<${AiMissing} message=${info.aiMessage} />`}<${QueueStep} info=${info} queue=${queue} setQueue=${(next) => dpatch({ queue: next })} />`;
+    bar = html`<span class="ab-status">${queue.length ? `${queue.length} hasta, ${queue.reduce((n, q) => n + q.docs.length, 0)} belge taranmaya hazır.` : "Taranacak hastaları ve belgelerini ekleyin."}</span>
+      <button class="btn primary" disabled=${!queue.length} onClick=${() => dpatch({ step: 1 })}>Devam: bilgileri seçin ${icon("arrowRight")}</button>`;
   }
 
   return html`<div class="wizard">
     <div class="page"><div class="page-in">
       <div class="page-head"><div><h1>Belgelerden veri aktarımı</h1>
-        <p class="sub">Hasta belgelerini yükleyin, yapay zekâ REDCap alanlarını bulsun, siz kontrol edip gönderin.</p></div></div>
+        <p class="sub">Hasta belgelerini ekleyin, yapay zekâ REDCap alanlarını bulsun, siz kontrol edip gönderin.</p></div></div>
       <${Steps} labels=${labels} current=${step} />
       ${body}
     </div></div>
-    <div class="wiz-bar">${bar}</div>
+    ${bar && html`<div class="wiz-bar">${bar}</div>`}
   </div>`;
 }
 
-function QueueStep({ queue, setQueue }) {
+function AiMissing({ message }) {
+  return html`<div class="notice warn">${icon("alert")}<div class="txt"><strong>Yapay zekâ kullanılamıyor</strong><span> ${message}</span></div>
+    <button class="btn" onClick=${() => go("preferences")}>Ayarlar</button></div>`;
+}
+
+function ScanSummary({ summary, onClose }) {
+  const s = summary;
+  const tone = s.error || s.skipped.length || s.stopped ? "warn" : "ok";
+  return html`<div class=${"notice " + tone}>${icon(tone === "ok" ? "check" : "alert")}<div class="txt">
+      <strong>${s.scanned} / ${s.total} hastanın belgeleri tarandı.</strong>
+      ${s.error && html`<span> Tarama durdu: ${s.error}</span>`}
+      ${s.stopped === "cancelled" && html`<span> Tarama sizin isteğinizle durduruldu.</span>`}
+      ${s.remaining > 0 && html`<span> Taranmayan ${s.remaining} hasta “Hastalar ve belgeler” listesinde bekliyor.</span>`}
+      ${s.skipped.length > 0 && html`<ul style="margin:6px 0 0 18px">${s.skipped.slice(0, MAX_LIST).map((x) => html`<li>${x.label} · ${x.error}</li>`)}</ul>`}
+    </div>
+    <button class="icon-btn" aria-label="Kapat" onClick=${onClose}>${icon("x")}</button></div>`;
+}
+
+function QueueStep({ info, queue, setQueue }) {
   const [mode, setMode] = useState("new");
   const [idType, setIdType] = useState("tc");
   const [identifier, setIdentifier] = useState("");
   const [label, setLabel] = useState("");
   const [docs, setDocs] = useState([]);
-  const idOk = mode === "new" || (idType === "tc" ? tcValid(identifier) : /^\d+-\d+$/.test(identifier.trim()));
+  const idOk = mode === "new" || (idType === "tc" ? tcValid(identifier) : identifier.trim().length > 0);
+  const choose = async () => {
+    try {
+      const picked = await api.chooseDocuments();
+      const known = new Set(docs.map((x) => x.path));
+      setDocs([...docs, ...picked.filter((x) => !known.has(x.path))]);
+    } catch (err) {
+      toast(errorText(err), "danger");
+    }
+  };
   const add = () => {
-    setQueue([...queue, { id: "q" + Date.now(), label: label.trim(), mode, idType: mode === "new" ? null : idType, identifier: identifier.trim(), docs }]);
+    setQueue([...queue, { id: "q" + Date.now(), label: label.trim(), mode, idType: mode === "new" ? null : idType, identifier: mode === "new" ? "" : identifier.trim(), docs }]);
     setDocs([]); setLabel(""); setIdentifier("");
     toast("Hasta listeye eklendi.", "ok");
   };
+  const ext = (info.extensions || []).map((e) => e.replace(".", "").toUpperCase()).join(", ");
   return html`<div class="grid2">
     <section class="panel">
       <header class="panel-h"><div><h2>Hasta ekle</h2><p class="sub">Bir hastanın tüm belgelerini birlikte ekleyin.</p></div></header>
       <div class="panel-b">
         <div class="fld"><span class="lab">Hasta</span>
           <${Seg} label="Hasta türü" value=${mode} onChange=${setMode} options=${[{ code: "new", label: "Yeni hasta" }, { code: "existing", label: "REDCap'te kayıtlı" }]} /></div>
+        ${mode === "new" && html`<p class="help" style="margin-top:-6px">T.C. kimlik numarası belgelerde aranır; bulunamazsa gönderirken sorulur.</p>`}
         ${mode === "existing" && html`<div class="fld"><span class="lab">Hastayı nasıl bulalım?</span>
           <${Seg} small label="Tanımlayıcı" value=${idType} onChange=${(v) => { setIdType(v); setIdentifier(""); }} options=${[{ code: "tc", label: "T.C. kimlik no" }, { code: "record", label: "Kayıt no" }]} />
-          <input class="input w-m" aria-label=${idType === "tc" ? "T.C. kimlik numarası" : "Kayıt numarası"} inputmode=${idType === "tc" ? "numeric" : "text"}
-            placeholder=${idType === "tc" ? "11 haneli numara" : "Örn. 17-5"} value=${identifier} onInput=${(e) => setIdentifier(idType === "tc" ? e.target.value.replace(/\D/g, "").slice(0, 11) : e.target.value)} />
-          ${identifier && !idOk && html`<span class="err">${idType === "tc" ? "Geçerli bir T.C. kimlik numarası girin." : "Kayıt numarasını 17-5 biçiminde yazın."}</span>`}
+          <input class="input w-m" aria-label=${idType === "tc" ? "T.C. kimlik numarası" : "Kayıt numarası"} inputmode=${idType === "tc" ? "numeric" : "text"} autocomplete="off"
+            placeholder=${idType === "tc" ? "11 haneli numara" : "REDCap kayıt numarası"} value=${identifier} onInput=${(e) => setIdentifier(idType === "tc" ? e.target.value.replace(/\D/g, "").slice(0, 11) : e.target.value)} />
+          ${identifier && !idOk && html`<span class="err">Geçerli bir T.C. kimlik numarası girin.</span>`}
+          ${idType === "tc" && html`<span class="help">Numara yalnızca eşleştirme için kullanılır; bu bilgisayarda saklanmaz.</span>`}
         </div>`}
         <div class="fld"><label for="q-label">Listede görünecek kısa ad <span class="muted">(isteğe bağlı)</span></label>
           <input id="q-label" class="input w-m" placeholder="Örn. AY-01" value=${label} onInput=${(e) => setLabel(e.target.value)} />
           <span class="help">Hastanın adını yazmayın; yalnızca sizin ayırt etmeniz için.</span></div>
         <div class="fld"><span class="lab">Belgeler</span>
-          <${DropZone} onFiles=${(list) => setDocs([...docs, ...list.map((x) => ({ name: x.name }))])} hint="PDF, Word (DOCX), TXT, RTF veya görüntü dosyası" />
+          <div class="drop">${icon("upload")}<strong>Hastanın belgelerini seçin</strong>
+            <button type="button" class="btn sm" onClick=${choose}>Bilgisayardan seçin</button>
+            <small class="muted">${ext}. Görüntüler OCR ile okunur.</small></div>
           <${FileList} files=${docs} onRemove=${(i) => setDocs(docs.filter((_, j) => j !== i))} /></div>
         <button class="btn primary" disabled=${!docs.length || !idOk} onClick=${add}>${icon("plus")} Hastayı listeye ekle</button>
         ${!docs.length && html`<p class="help" style="margin-top:8px">Eklemek için en az bir belge seçin.</p>`}
@@ -115,67 +217,83 @@ function QueueStep({ queue, setQueue }) {
       <header class="panel-h"><div><h2>Taranacak hastalar</h2><p class="sub">${queue.length} hasta</p></div></header>
       ${queue.length ? html`<ul class="queue">${queue.map((q, i) => html`<li key=${q.id}>
           <span class="avatar">${i + 1}</span>
-          <div><strong>${patientName(q)}</strong><small class="muted" style="display:block">${idLine(q)}</small></div>
+          <div><strong>${patientName(q)}</strong><small class="muted" style="display:block">${queueLine(q)}</small></div>
           <button class="icon-btn" aria-label="Hastayı listeden çıkar" onClick=${() => setQueue(queue.filter((x) => x.id !== q.id))}>${icon("trash")}</button>
-          <div class="docs">${q.docs.map((d) => html`<span class="chip">${icon("doc")}<span>${d.name}</span></span>`)}</div>
+          <div class="docs">${q.docs.map((x) => html`<span class="chip" title=${x.name}>${icon("doc")}<span>${x.name}</span></span>`)}</div>
         </li>`)}</ul>`
         : html`<div class="empty">${icon("doc")}<strong>Henüz hasta eklenmedi</strong><span>Soldaki formdan hasta ve belgelerini ekleyin.</span></div>`}
     </section>
   </div>`;
 }
 
-function ScopeStep({ scope, setScope }) {
-  const forms = Object.keys(D.FORMS);
-  const [active, setActive] = useState("mr");
+function ScopeStep({ info, scope, setScope }) {
+  const forms = info.forms.filter((f) => f.fields.length);
+  const [active, setActive] = useState(forms[0]?.name);
   const [q, setQ] = useState("");
-  const fieldsIn = (form) => D.fieldsOf(form).filter((f) => !["calc", "readonly"].includes(f.type));
-  const countIn = (form) => fieldsIn(form).filter((f) => scope.fields.has(f.name)).length;
+  const chosen = new Set(scope.fields);
+  const total = forms.reduce((n, f) => n + f.fields.length, 0);
+  const countIn = (form) => form.fields.filter((f) => chosen.has(f.name)).length;
   const setFields = (names, on) => {
-    const next = new Set(scope.fields);
+    const next = new Set(chosen);
     names.forEach((n) => (on ? next.add(n) : next.delete(n)));
-    setScope({ ...scope, fields: next });
+    setScope({ ...scope, fields: [...next] });
   };
-  const shown = q ? D.allFields().filter((f) => !["calc", "readonly"].includes(f.type) && norm(f.label + " " + f.name).includes(norm(q))) : fieldsIn(active).map((f) => ({ ...f, form: active }));
+  const refresh = () => api.documentsState().then((next) => dpatch({ info: next }), () => {});
+  const editForm = async (form) => {
+    const p = await editRules(form.label + " formu", form.rule || {});
+    if (!p) return;
+    try { await api.saveFormRule(form.name, p); toast("Talimat kaydedildi.", "ok"); refresh(); } catch (err) { toast(errorText(err), "danger"); }
+  };
+  const editField = async (f) => {
+    const p = await editRules(f.label + " alanı", f.rule || {});
+    if (!p) return;
+    try { await api.saveFieldRule(f.name, p); toast("Talimat kaydedildi.", "ok"); refresh(); } catch (err) { toast(errorText(err), "danger"); }
+  };
+  const activeForm = forms.find((f) => f.name === active) || forms[0];
+  const shown = q
+    ? forms.flatMap((form) => form.fields.filter((f) => norm(f.label + " " + f.name).includes(norm(q))).map((f) => ({ ...f, formLabel: form.label })))
+    : (activeForm?.fields || []);
   return html`<div>
     <div class="choice-cards">
       <button class=${"choice-card" + (scope.mode === "all" ? " on" : "")} onClick=${() => setScope({ ...scope, mode: "all" })}>
         <span class="box"></span>
-        <div><strong>Projedeki tüm alanlar</strong><span>${TOTAL_FIELDS} alan. Belgede ne varsa bulunur; tarama daha uzun sürer.</span></div>
+        <div><strong>Projedeki tüm alanlar</strong><span>${total} alan. Belgede ne varsa bulunur; tarama daha uzun sürer.</span></div>
       </button>
       <button class=${"choice-card" + (scope.mode === "custom" ? " on" : "")} onClick=${() => setScope({ ...scope, mode: "custom" })}>
         <span class="box"></span>
-        <div><strong>Seçtiğim formlar ve alanlar</strong><span>${scope.fields.size} alan seçili. Daha hızlı ve daha az hatalı.</span></div>
+        <div><strong>Seçtiğim formlar ve alanlar</strong><span>${scope.fields.length} alan seçili. Daha hızlı ve daha az hatalı.</span></div>
       </button>
     </div>
     ${scope.mode === "custom" && html`<section class="panel">
-      <header class="panel-h"><div><h2>Aranacak alanlar</h2><p class="sub">Seçiminiz bu proje için hatırlanır.</p></div>
+      <header class="panel-h"><div><h2>Aranacak alanlar</h2><p class="sub">Seçiminiz bu proje için hatırlanır. Talimatlar Ayarlar > Alanlar ve talimatlar bölümünde de düzenlenebilir.</p></div>
         <label class="search" style="flex:0 1 320px">${icon("search")}<input class="input" type="search" placeholder="Alan ara" aria-label="Alan ara" value=${q} onInput=${(e) => setQ(e.target.value)} /></label>
       </header>
       <div class="scope">
         <div class="scope-forms">
           ${forms.map((form) => {
-            const n = countIn(form), total = fieldsIn(form).length;
-            return html`<div class=${"scope-row" + (form === active && !q ? " on" : "")}>
-              <input type="checkbox" aria-label=${formLabel(form) + " formunun tüm alanları"} checked=${n === total} ref=${(el) => el && (el.indeterminate = n > 0 && n < total)}
-                onChange=${(e) => setFields(fieldsIn(form).map((f) => f.name), e.target.checked)} style="width:20px;height:20px;accent-color:var(--brand)" />
-              <button class="name" onClick=${() => { setActive(form); setQ(""); }}>${formLabel(form)}</button>
-              <small class="num">${n}/${total}</small>
-              ${D.RULES.forms[form] && html`<span class="badge b-brand" title=${ruleSummary(D.RULES.forms[form])}>talimat</span>`}
+            const n = countIn(form), all = form.fields.length;
+            return html`<div class=${"scope-row" + (form.name === activeForm?.name && !q ? " on" : "")}>
+              <input type="checkbox" aria-label=${form.label + " formunun tüm alanları"} checked=${n === all} ref=${(el) => el && (el.indeterminate = n > 0 && n < all)}
+                onChange=${(e) => setFields(form.fields.map((f) => f.name), e.target.checked)} style="width:20px;height:20px;accent-color:var(--brand)" />
+              <button class="name" onClick=${() => { setActive(form.name); setQ(""); }}>${form.label}</button>
+              <small class="num">${n}/${all}</small>
+              ${form.rule && html`<span class="badge b-brand" title=${ruleSummary(form.rule)}>talimat</span>`}
             </div>`;
           })}
         </div>
         <div class="scope-fields">
           <div class="scope-head">
-            <strong style="flex:1">${q ? `“${q}” için sonuçlar` : formLabel(active)}</strong>
-            ${!q && html`<button class="btn sm" onClick=${async () => { const p = await editRules(formLabel(active) + " formu", D.RULES.forms[active] || {}); if (p) { D.RULES.forms[active] = p; setScope({ ...scope }); } }}>${icon("rules")} Form talimatları</button>`}
+            <strong style="flex:1">${q ? `“${q}” için sonuçlar` : activeForm?.label}</strong>
+            ${!q && activeForm && html`<button class="btn sm" onClick=${() => editForm(activeForm)}>${icon("rules")} Form talimatları</button>`}
           </div>
           ${shown.map((f) => html`<div class="scope-row">
-            <input type="checkbox" id=${"sc-" + f.name} checked=${scope.fields.has(f.name)} onChange=${(e) => setFields([f.name], e.target.checked)} style="width:20px;height:20px;accent-color:var(--brand)" />
-            <label for=${"sc-" + f.name} style="flex:1">${f.label}${q && html` <small>· ${formLabel(f.form)}</small>`}<small style="display:block;font-family:var(--mono)">${f.name}</small></label>
-            ${D.RULES.fields[f.name] && html`<span class="badge b-brand" title=${ruleSummary(D.RULES.fields[f.name])}>talimat</span>`}
-            <button class="icon-btn" title="Bu alan için yapay zekâ talimatı" aria-label=${f.label + " için talimat"}
-              onClick=${async () => { const p = await editRules(f.label + " alanı", D.RULES.fields[f.name] || {}); if (p) { D.RULES.fields[f.name] = p; setScope({ ...scope }); } }}>${icon("rules")}</button>
+            <input type="checkbox" id=${"sc-" + f.name} checked=${chosen.has(f.name)} onChange=${(e) => setFields([f.name], e.target.checked)} style="width:20px;height:20px;accent-color:var(--brand)" />
+            <label for=${"sc-" + f.name} style="flex:1">${f.label}${q && html` <small>· ${f.formLabel}</small>`}<small style="display:block;font-family:var(--mono)">${f.name}</small></label>
+            ${f.extra && html`<span class="badge">ek alan</span>`}
+            ${f.rule && html`<span class="badge b-brand" title=${ruleSummary(f.rule)}>talimat</span>`}
+            <button class="icon-btn" title="Bu alan için yapay zekâ talimatı" aria-label=${f.label + " için talimat"} onClick=${() => editField(f)}>${icon("rules")}</button>
           </div>`)}
+          ${!shown.length && html`<p class="muted" style="padding:12px">Eşleşen alan yok.</p>`}
         </div>
       </div>
     </section>`}
@@ -184,9 +302,9 @@ function ScopeStep({ scope, setScope }) {
 
 function ScanStep({ queue, scan }) {
   const s = scan || { patient: queue.length, doc: 0, total: queue.length };
-  const docsTotal = queue.reduce((n, q) => n + q.docs.length, 0);
+  const docsTotal = Math.max(1, queue.reduce((n, q) => n + q.docs.length, 0));
   const docsDone = queue.slice(0, s.patient).reduce((n, q) => n + q.docs.length, 0) + s.doc;
-  const pct = Math.round((docsDone / docsTotal) * 100);
+  const pct = Math.min(100, Math.round((docsDone / docsTotal) * 100));
   const current = queue[s.patient];
   return html`<section class="panel">
     <div class="scan-hero">
@@ -196,7 +314,7 @@ function ScanStep({ queue, scan }) {
     </div>
     <ul class="scan-list">${queue.map((q, i) => html`<li>
       ${i < s.patient ? html`<span class="badge b-ok">${icon("check")} Bitti</span>` : i === s.patient ? html`<span class="spin"></span>` : html`<span class="badge">Sırada</span>`}
-      <span class="lbl"><strong>${patientName(q)}</strong> <span class="muted">· ${idLine(q)}</span></span>
+      <span class="lbl"><strong>${patientName(q)}</strong> <span class="muted">· ${queueLine(q)}</span></span>
       <span class="muted small">${q.docs.length} belge</span>
     </li>`)}</ul>
   </section>`;
@@ -528,6 +646,7 @@ export function ExcelView() {
     }
   };
   const runImport = async () => {
+    if (!(await confirmReplaceReview())) return;
     const cur = X();
     patch({ busy: { stage: "mapping" } });
     try {

@@ -322,7 +322,6 @@ FORM_STATUS["17-3|basvuru:1:mr:1"] = "1";
 const DOC_A = "poliklinik_notu_04.03.2024.pdf";
 const DOC_B = "hemsire_degerlendirme.docx";
 const DOC_C = "uroloji_konsultasyon.pdf";
-export const SAMPLE_AI_DOCS = [{ name: DOC_A }, { name: DOC_B }, { name: DOC_C }];
 
 export const AI_SUGGESTIONS = {
   hasta_bilgileri: [
@@ -349,12 +348,6 @@ export const AI_SUGGESTIONS = {
 };
 
 // ---------- document import: scan results ----------
-export const SAMPLE_QUEUE = [
-  { id: "q1", label: "AY-01", mode: "new", idType: null, identifier: "", docs: [{ name: "patoloji_raporu_AY.pdf" }, { name: "mr_raporu_AY.pdf" }, { name: "poliklinik_notu_AY.docx" }] },
-  { id: "q2", label: "Kontrol hastası", mode: "existing", idType: "tc", identifier: "10000000146", docs: [{ name: "epikriz_2024-11.pdf" }, { name: "laboratuvar_2024-11.pdf" }] },
-  { id: "q3", label: "", mode: "existing", idType: "record", identifier: "17-5", docs: [{ name: "biyopsi_patoloji.pdf" }] },
-];
-
 const R = (form, field, value, conf, evidence, source, extra = {}) => ({ form, field, value, conf, evidence, source, status: value === "" ? "not_found" : extra.review ? "uncertain" : "found", ...extra });
 
 export const SCAN_RESULTS = {
@@ -457,21 +450,6 @@ export const EXCEL_RESULTS = [
 ];
 
 // ---------- settings ----------
-export const LLM_SETTINGS = {
-  provider: "gateway",
-  gatewayUrl: "https://llm-gateway.ornek-hastane.org/v1",
-  localUrl: "http://localhost:11434",
-  remoteUrl: "",
-  apiUrl: "",
-  model: "deepseek/deepseek-v4-flash",
-  temperature: 0,
-  maxTokens: 8192,
-  timeout: 600,
-  numCtx: 16384,
-  jsonSchema: true,
-  thinking: false,
-};
-
 export const RULES = {
   forms: { biyopsi: { prompt_append: "Patoloji raporu varsa radyoloji raporundaki değerleri kullanma.", selection_rule: "latest" } },
   fields: { total_psa: { selection_rule: "latest", max_candidates: 3 }, mr_pirads: { selection_rule: "highest" } },

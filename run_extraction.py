@@ -561,7 +561,12 @@ def _call_llm_with_metadata(
 ) -> ModelCallResult:
     app_settings = load_json("app_config.json")
     output_schema = schema if schema is not None else ModelExtractionResponse.model_json_schema()
-    llm_settings = merge_llm_settings(app_settings.get("llm", {}), config.llm)
+    if (config.llm or {}).get("managed_by") == "ai_service":
+        # A whole service from the REDCap module or an administrator: nothing of the app's
+        # built-in default (headers, routing, keys) may be mixed in.
+        llm_settings = dict(config.llm)
+    else:
+        llm_settings = merge_llm_settings(app_settings.get("llm", {}), config.llm)
     llm_settings = _settings_with_ignored_providers(llm_settings, ignored_providers)
     provider = create_provider(llm_settings)
     response = provider.generate(messages, output_schema, llm_settings)

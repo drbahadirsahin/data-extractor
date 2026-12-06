@@ -14,7 +14,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from services import app_info
+from services.ai import AiService
+from services.ai_fill import AiFillService
+from services.project_rules import ProjectRulesService
 from services.data_entry_service import DataEntryService
+from services.document_import import DOCUMENT_FILTER, DocumentImportService
 from services.errors import ServiceError
 from services.projects import ProjectService
 from services.review import ReviewService
@@ -46,6 +50,10 @@ class WebApi:
             runtime, projects=self.projects, identity=self.data.identity, redcap_client_factory=self.data.redcap_client_factory
         )
         self.spreadsheets = SpreadsheetImportService(runtime, projects=self.projects, data=self.data, review=self.review)
+        self.ai = AiService(runtime, projects=self.projects)
+        self.rules = ProjectRulesService(runtime, data=self.data)
+        self.documents = DocumentImportService(runtime, projects=self.projects, data=self.data, review=self.review)
+        self.ai_fill = AiFillService(runtime, data=self.data)
         self._push: Callable[[str, Any], None] = lambda name, payload=None: None
         self._classic_window: Any = None
 
@@ -124,6 +132,54 @@ class WebApi:
     @expose("checkUpdates", kind="job")
     def check_updates(self, progress: Any = None, cancelled: Any = None) -> dict[str, Any]:
         return app_info.check_updates(self.runtime.app_config)
+
+    # ---------- settings: the AI service ----------
+    @expose("aiStatus")
+    def ai_status(self) -> dict[str, Any]:
+        """Which AI service is in use and where it was set; an administrator's own one too."""
+        return self.ai.status()
+
+    @expose("testModel", kind="job")
+    def test_model(self, draft: dict[str, Any] | None = None, progress: Any = None, cancelled: Any = None) -> dict[str, Any]:
+        """Send a tiny request with no patient data; with ``draft``, try an administrator's form first."""
+        with user_error("Yapay zekâ sunucusu denenemedi", "ai_test_failed"):
+            return self.ai.test(dict(draft) if isinstance(draft, dict) else None)
+
+    @expose("aiSaveOverride")
+    def ai_save_override(self, draft: dict[str, Any]) -> dict[str, Any]:
+        with user_error("Yapay zekâ ayarı kaydedilemedi", "ai_override_failed"):
+            return self.ai.save_override(dict(draft or {}))
+
+    @expose("aiUseOverride")
+    def ai_use_override(self, enabled: bool) -> dict[str, Any]:
+        with user_error("Yapay zekâ ayarı değiştirilemedi", "ai_override_failed"):
+            return self.ai.set_override_enabled(bool(enabled))
+
+    # ---------- settings: scan instructions and extra fields ----------
+    @expose("rulesState")
+    def rules_state(self) -> dict[str, Any]:
+        with user_error("Talimatlar okunamadı", "rules_failed"):
+            return self.rules.state()
+
+    @expose("saveFormRule")
+    def save_form_rule(self, form_name: str, rule: dict[str, Any] | None) -> dict[str, Any]:
+        with user_error("Talimat kaydedilemedi", "rules_failed"):
+            return self.rules.save_form_rule(str(form_name or ""), rule)
+
+    @expose("saveFieldRule")
+    def save_field_rule(self, field_name: str, rule: dict[str, Any] | None) -> dict[str, Any]:
+        with user_error("Talimat kaydedilemedi", "rules_failed"):
+            return self.rules.save_field_rule(str(field_name or ""), rule)
+
+    @expose("saveExtraField")
+    def save_extra_field(self, original_name: str | None, field: dict[str, Any]) -> dict[str, Any]:
+        with user_error("Ek alan kaydedilemedi", "rules_failed"):
+            return self.rules.save_extra_field(str(original_name) if original_name else None, dict(field or {}))
+
+    @expose("removeExtraField")
+    def remove_extra_field(self, name: str) -> dict[str, Any]:
+        with user_error("Ek alan silinemedi", "rules_failed"):
+            return self.rules.remove_extra_field(str(name or ""))
 
     @expose("installUpdate", kind="main")
     def install_update(self) -> bool:
@@ -254,6 +310,63 @@ class WebApi:
         return path
 
     # ---------- Excel import ----------
+    # ---------- document import ----------
+    @expose("documentsState")
+    def documents_state(self) -> dict[str, Any]:
+        """Forms and fields to scan, the choice made last time, and whether AI can be used."""
+        with user_error("Belge aktarımı hazırlanamadı", "documents_failed"):
+            return self.documents.state()
+
+    @expose("chooseDocuments", kind="main")
+    def choose_documents(self) -> list[dict[str, str]]:
+        from PySide6.QtWidgets import QApplication, QFileDialog
+
+        start = self.runtime.settings.ui.last_open_directory or ""
+        paths, _ = QFileDialog.getOpenFileNames(QApplication.activeWindow(), "Hastanın belgeleri", start, f"{DOCUMENT_FILTER};;Tüm dosyalar (*)")
+        if paths:
+            self.runtime.settings.ui.last_open_directory = str(Path(paths[0]).parent)
+            self.runtime.settings_store.save(self.runtime.settings)
+        return [{"path": path, "name": Path(path).name} for path in paths]
+
+    @expose("scanDocuments", kind="job")
+    def scan_documents(
+        self, queue: list[dict[str, Any]], scope: dict[str, Any], progress: Any = None, cancelled: Any = None
+    ) -> dict[str, Any]:
+        with user_error("Belgeler taranamadı", "documents_scan_failed"):
+            return self.documents.scan(list(queue or []), dict(scope or {}), progress=progress, cancelled=cancelled)
+
+    # ---------- filling the open form from documents ----------
+    @expose("aiFillState")
+    def ai_fill_state(self, record_id: str, key: str) -> dict[str, Any]:
+        """Whether AI can be used, and the instructions saved for the open form."""
+        with user_error("Yapay zekâ ile doldurma hazırlanamadı", "ai_fill_failed"):
+            return self.ai_fill.state(str(record_id), str(key))
+
+    @expose("aiFill", kind="job")
+    def ai_fill_form(
+        self,
+        record_id: str,
+        key: str,
+        paths: list[str],
+        fields: list[str],
+        form_rule: dict[str, Any] | None = None,
+        field_rules: dict[str, Any] | None = None,
+        progress: Any = None,
+        cancelled: Any = None,
+    ) -> dict[str, Any]:
+        """Suggestions for the open form's chosen fields; nothing is written to the form."""
+        with user_error("Belgeler taranamadı", "ai_fill_failed"):
+            return self.ai_fill.fill(
+                str(record_id),
+                str(key),
+                list(paths or []),
+                list(fields or []),
+                form_rule,
+                dict(field_rules or {}),
+                progress=progress,
+                cancelled=cancelled,
+            )
+
     @expose("chooseExcel", kind="main")
     def choose_excel(self) -> str | None:
         from PySide6.QtWidgets import QApplication, QFileDialog

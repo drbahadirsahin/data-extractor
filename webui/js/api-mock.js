@@ -15,7 +15,65 @@ const state = {
   tcIndex: { "10000000146": "17-6" },
   // Older records nobody has bound to a patient yet.
   unlinked: new Set(["17-2", "17-7", "17-9", "17-12"]),
+  // Fields chosen for the last document scan (the project file keeps it in the app).
+  docSelection: { mode: "custom", fields: ["hasta_dogum_tarihi", "hasta_yasadigi_sehir", "total_psa", "serbest_psa", "mr_pirads", "gleason_primer", "gleason_sekonder", "biyopsi_tarihi"] },
+  // The AI service: as the REDCap module sets it, and an administrator's own one on this computer.
+  ai: {
+    module: { configured: true, source: "system", protocol: "openai_compatible", base_url: "http://10.20.0.5:8000/v1", model: "qwen3-32b" },
+    override: { enabled: false, protocol: "openai_compatible", baseUrl: "", model: "", maxTokens: null, timeoutSeconds: null, contextWindow: null, temperature: null, thinking: "", structuredOutput: true, requestOptions: "", hasKey: false },
+  },
 };
+const PROTOCOL_TEXT = { openai_compatible: "OpenAI uyumlu", ollama: "Ollama" };
+const hostOf = (url) => { try { return new URL(url).host; } catch { return url; } };
+function aiStatus() {
+  const admin = !NOT_ADMIN && !!state.project;
+  const o = state.ai.override;
+  if (admin && o.enabled) {
+    return { source: "override", ready: true, scope: null, protocol: PROTOCOL_TEXT[o.protocol], server: hostOf(o.baseUrl), model: o.model, message: null, isAdmin: true, override: { ...o } };
+  }
+  const m = state.ai.module;
+  const ready = !!state.project && m.configured;
+  return {
+    source: ready ? "module" : "none", ready, scope: m.source, protocol: ready ? PROTOCOL_TEXT[m.protocol] : null,
+    server: ready ? hostOf(m.base_url) : null, model: ready ? m.model : null,
+    message: ready ? null : state.project ? "Yapay zekâ sunucusu ayarlanmamış. REDCap yöneticiniz TC Identity Guard modülünün ayarlarından sunucuyu tanımlamalı." : "Önce bir REDCap projesi bağlayın.",
+    isAdmin: admin, override: admin ? { ...o } : null,
+  };
+}
+function aiDraftProblem(d) {
+  if (!String(d.base_url || "").trim()) return "Sunucu adresini yazın.";
+  if (!/^https?:\/\/[^\s/?#@]+(\/[^\s?#]*)?$/.test(String(d.base_url).trim())) return "Sunucu adresi kullanıcı adı, parola veya sorgu içermeyen bir http:// ya da https:// adresi olmalı.";
+  if (!String(d.model || "").trim()) return "Model adını yazın.";
+  if (d.request_options && String(d.request_options).trim()) {
+    try { const v = JSON.parse(d.request_options); if (!v || typeof v !== "object" || Array.isArray(v)) throw 0; }
+    catch { return 'İsteğe eklenecek alanlar bir JSON nesnesi olmalı, örneğin {"chat_template_kwargs": {"enable_thinking": false}}.'; }
+  }
+  return null;
+}
+const aiFail = (message, code) => { const err = new Error(message); err.code = code; throw err; };
+
+// ---------- scan instructions and extra fields (same shapes as services/project_rules.py) ----------
+const cleanRule = (r) => {
+  const out = {};
+  for (const [k, v] of Object.entries(r || {})) if (v !== "" && v != null) out[k] = typeof v === "string" ? v.trim() : v;
+  return Object.keys(out).length ? out : null;
+};
+function rulesState() {
+  const fields = [];
+  for (const [form, def] of Object.entries(D.FORMS)) {
+    for (const sec of def.sections) for (const f of sec.fields) {
+      if (f.type === "readonly" || f.type === "calc") continue;
+      fields.push({ code: f.name, label: `${f.label} · ${def.label}`, hint: f.name });
+    }
+  }
+  const labelOf = Object.fromEntries(fields.map((f) => [f.code, f.label]));
+  return {
+    forms: Object.entries(D.FORMS).map(([name, def]) => ({ name, label: def.label, rule: cleanRule(D.RULES.forms[name]) })),
+    fieldRules: Object.entries(D.RULES.fields).filter(([, r]) => cleanRule(r)).map(([name, r]) => ({ name, label: labelOf[name] || name, rule: cleanRule(r) })),
+    fields,
+    extras: D.EXTRA_FIELDS.map((f) => ({ name: f.name, form: f.form, type: f.type, label: f.label, note: f.note || "", choices: f.choices || [] })),
+  };
+}
 const inView = (r) => !projectOf().dags.length || state.dagSelection.includes(r.dag);
 
 const projectOf = () => state.projects.find((p) => p.id === state.project);
@@ -319,27 +377,88 @@ export const mockApi = {
     return offline ? { outcome: "provisional", id, created: true, provisional: true } : { outcome: "created", id, created: true };
   },
 
-  async aiFill({ form, fields }, onProgress) {
-    const steps = ["Belgeler okunuyor", "Metin hazırlanıyor", "Yapay zekâ yanıtı bekleniyor", "Değerler REDCap biçimine çevriliyor"];
-    for (let i = 0; i < steps.length; i++) {
-      onProgress && onProgress(i, steps.length, steps[i]);
-      await wait(650);
-    }
-    return (D.AI_SUGGESTIONS[form] || []).filter((s) => fields.includes(s.field));
+  // ---------- filling the open form from documents (same shapes as services/ai_fill.py) ----------
+  async aiFillState(record, key, form) {
+    await wait(150);
+    const st = aiStatus();
+    const fieldRules = {};
+    for (const f of D.FORMS[form] ? D.fieldsOf(form) : []) if (cleanRule(D.RULES.fields[f.name])) fieldRules[f.name] = cleanRule(D.RULES.fields[f.name]);
+    const fields = D.FORMS[form] ? D.fieldsOf(form).filter((f) => !["calc", "readonly", "descriptive"].includes(f.type) && f.name !== "record_id").map((f) => f.name) : [];
+    return { aiReady: st.ready, aiMessage: st.ready ? null : st.message, fields, formRule: cleanRule(D.RULES.forms[form]), fieldRules, extensions: [".doc", ".docx", ".jpeg", ".jpg", ".odt", ".pdf", ".png", ".rtf", ".txt"] };
+  },
+  aiFill({ form, paths, fields }, onProgress) {
+    let stop = false;
+    const promise = (async () => {
+      if (!aiStatus().ready) throw new Error(aiStatus().message);
+      const names = paths.map((p) => p.split("/").pop());
+      let read = 0;
+      let stopped = null;
+      for (let i = 0; i < names.length; i++) {
+        if (stop) { stopped = "cancelled"; break; }
+        onProgress && onProgress(i, names.length, names[i]);
+        await wait(700);
+        read++;
+      }
+      onProgress && onProgress(names.length, names.length, "");
+      await wait(300);
+      const suggestions = read ? (D.AI_SUGGESTIONS[form] || []).filter((s) => fields.includes(s.field)).map((s, i) => ({ ...clone(s), source: names[i % read] })) : [];
+      return { suggestions, read, total: names.length, skipped: [], stopped, error: null };
+    })();
+    promise.cancel = () => { stop = true; };
+    return promise;
   },
 
-  // Document scan (prototype only): the results wait in the same review list as Excel's.
-  async scan(queue, onProgress) {
-    for (let i = 0; i < queue.length; i++) {
-      for (let d = 0; d < queue[i].docs.length; d++) {
-        onProgress && onProgress(i, d, queue.length);
-        await wait(550);
+  // ---------- document import (same shapes as services/document_import.py) ----------
+  async documentsState() {
+    await wait(200);
+    const st = aiStatus();
+    return {
+      forms: Object.entries(D.FORMS).map(([name, def]) => ({
+        name, label: def.label, rule: cleanRule(D.RULES.forms[name]),
+        fields: D.fieldsOf(name).filter((f) => !["calc", "readonly"].includes(f.type))
+          .map((f) => ({ name: f.name, label: f.label, rule: cleanRule(D.RULES.fields[f.name]), extra: false }))
+          .concat(D.EXTRA_FIELDS.filter((x) => x.form === name).map((x) => ({ name: x.name, label: x.label, rule: cleanRule(D.RULES.fields[x.name]), extra: true }))),
+      })),
+      selection: clone(state.docSelection),
+      aiReady: st.ready, aiMessage: st.ready ? null : st.message,
+      pendingReview: state.review?.patients?.length ? { source: state.review.source, patients: state.review.patients.length } : null,
+      extensions: [".doc", ".docx", ".jpeg", ".jpg", ".odt", ".pdf", ".png", ".rtf", ".txt"],
+    };
+  },
+  async chooseDocuments() {
+    await wait(200);
+    const n = (state.docPicks = (state.docPicks || 0) + 1);
+    const names = [["patoloji_raporu.pdf", "mr_raporu.pdf", "poliklinik_notu.docx"], ["epikriz_2024-11.pdf", "laboratuvar_2024-11.pdf"], ["biyopsi_patoloji.pdf"]][(n - 1) % 3];
+    return names.map((name) => ({ path: `/Users/ornek/Belgeler/hasta${n}/${name}`, name }));
+  },
+  scanDocuments(queue, scope, onProgress) {
+    let stop = false;
+    const promise = (async () => {
+      state.docSelection = { mode: scope.mode, fields: [...(scope.fields || [])] };
+      const done = [];
+      const skipped = [];
+      let processed = 0;
+      let stopped = null;
+      for (let i = 0; i < queue.length && !stopped; i++) {
+        for (let d = 0; d < queue[i].docs.length; d++) {
+          if (stop) { stopped = "cancelled"; break; }
+          onProgress && onProgress(i, d, queue.length);
+          await wait(550);
+          if (/okunamaz|bozuk/.test(queue[i].docs[d].path)) skipped.push({ label: queue[i].label || `Hasta ${i + 1}`, error: `${queue[i].docs[d].path.split("/").pop()}: Dosyada okunabilir yazı bulunamadı.` });
+        }
+        if (stopped) break;
+        processed = i + 1;
+        const sample = ["q1", "q2", "q3"][i % 3];
+        done.push(reviewPatient({ id: "d" + i, label: queue[i].label || (queue[i].idType === "record" ? "Kayıt " + queue[i].identifier : `Hasta ${i + 1}`), mode: queue[i].mode,
+          idType: queue[i].mode === "new" ? (sample === "q1" ? null : "tc") : queue[i].idType, identifier: queue[i].mode === "new" ? (sample === "q1" ? "" : "10000000078") : queue[i].identifier,
+          docs: queue[i].docs, fields: clone(D.SCAN_RESULTS[sample]) }, "documents"));
       }
-    }
-    onProgress && onProgress(queue.length, 0, queue.length);
-    const patients = queue.map((q) => reviewPatient({ ...q, fields: clone(D.SCAN_RESULTS[q.id] || D.SCAN_RESULTS.q3) }, "documents"));
-    state.review = { source: "documents", project: state.project, patients };
-    return reviewPayload();
+      onProgress && onProgress(queue.length, 0, queue.length);
+      if (done.length) state.review = { source: "documents", project: state.project, patients: done };
+      return { review: done.length ? reviewPayload() : null, scanned: done.length, processed, total: queue.length, skipped, stopped, error: null };
+    })();
+    promise.cancel = () => { stop = true; };
+    return promise;
   },
 
   // ---------- Excel import ----------
@@ -532,7 +651,75 @@ export const mockApi = {
   },
   async saveBulkReport() { await wait(200); return "/Users/ornek/Masaüstü/tc_yukleme_raporu.csv"; },
 
-  async testModel() { await wait(900); return { ok: true, latencyMs: 820 }; },
+  async rulesState() { await wait(150); return rulesState(); },
+  async saveFormRule(form, rule) {
+    await wait(150);
+    const r = cleanRule(rule);
+    if (r) D.RULES.forms[form] = r; else delete D.RULES.forms[form];
+    return rulesState();
+  },
+  async saveFieldRule(field, rule) {
+    await wait(150);
+    const r = cleanRule(rule);
+    if (r) D.RULES.fields[field] = r; else delete D.RULES.fields[field];
+    return rulesState();
+  },
+  async saveExtraField(original, field) {
+    await wait(200);
+    if (!field.name || !field.label || !field.form) aiFail("Form, alan adı ve etiket gerekli.", "extra_field_invalid");
+    if (!/^[a-z][a-z0-9_]*$/.test(field.name)) aiFail("Alan adı küçük harfle başlamalı; yalnızca küçük harf, rakam ve alt çizgi içerebilir.", "extra_field_invalid");
+    const taken = rulesState().fields.map((f) => f.code).concat(D.EXTRA_FIELDS.filter((f) => f.name !== original).map((f) => f.name));
+    if (taken.includes(field.name)) aiFail("Bu alan adı projede zaten var. Başka bir ad seçin.", "extra_field_exists");
+    const choices = (field.choices || []).filter((c) => c.code || c.label);
+    if (["radio", "dropdown", "checkbox"].includes(field.type) && !choices.length) aiFail("Seçenekli alanlara en az bir seçenek ekleyin.", "extra_field_invalid");
+    const item = { ...field, choices: field.type === "yesno" && !choices.length ? [{ code: "1", label: "Evet" }, { code: "0", label: "Hayır" }] : choices };
+    const i = D.EXTRA_FIELDS.findIndex((f) => f.name === original);
+    if (i >= 0) D.EXTRA_FIELDS[i] = item; else D.EXTRA_FIELDS.push(item);
+    return rulesState();
+  },
+  async removeExtraField(name) {
+    await wait(150);
+    const i = D.EXTRA_FIELDS.findIndex((f) => f.name === name);
+    if (i >= 0) D.EXTRA_FIELDS.splice(i, 1);
+    delete D.RULES.fields[name];
+    return rulesState();
+  },
+  async aiStatus() { await wait(150); return aiStatus(); },
+  async testModel(draft) {
+    await wait(900);
+    if (draft) {
+      const problem = aiDraftProblem(draft);
+      if (problem) aiFail(problem, "ai_override_invalid");
+      if (/fail|hata/.test(draft.base_url)) aiFail("Yapay zekâ sunucusu denenemedi: Sunucuya ulaşılamadı. Adresi ve ağ bağlantısını kontrol edin.", "ai_test_failed");
+      return { latencyMs: 640, model: draft.model, server: hostOf(draft.base_url), answered: true };
+    }
+    const st = aiStatus();
+    if (!st.ready) aiFail(st.message, "ai_not_configured");
+    return { latencyMs: 820, model: st.model, server: st.server, answered: true };
+  },
+  async aiSaveOverride(draft) {
+    await wait(250);
+    if (NOT_ADMIN) aiFail("Bu ayarı yalnızca uygulama yöneticileri değiştirebilir.", "admin_only");
+    const problem = aiDraftProblem(draft);
+    if (problem) aiFail(problem, "ai_override_invalid");
+    const o = state.ai.override;
+    Object.assign(o, {
+      enabled: draft.enabled !== false, protocol: draft.protocol === "ollama" ? "ollama" : "openai_compatible",
+      baseUrl: String(draft.base_url).trim().replace(/\/+$/, ""), model: String(draft.model).trim(),
+      maxTokens: draft.max_tokens || null, timeoutSeconds: draft.timeout_seconds || null, contextWindow: draft.context_window || null,
+      temperature: draft.temperature === "" || draft.temperature == null ? null : +draft.temperature,
+      thinking: draft.thinking || "", structuredOutput: draft.structured_output !== false, requestOptions: draft.request_options || "",
+      hasKey: draft.key ? true : draft.clear_key ? false : o.hasKey,
+    });
+    return aiStatus();
+  },
+  async aiUseOverride(on) {
+    await wait(150);
+    const o = state.ai.override;
+    if (on && !(o.baseUrl && o.model)) aiFail("Önce sunucu adresini ve model adını kaydedin.", "ai_override_invalid");
+    o.enabled = !!on;
+    return aiStatus();
+  },
   async checkUpdates() { await wait(900); return { current: "0.3.0-dev", newer: false, version: null, notes: "" }; },
   async installUpdate() { await wait(200); return true; },
   async openDataFolder() { await wait(100); return true; },

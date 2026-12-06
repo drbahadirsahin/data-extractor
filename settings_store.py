@@ -53,6 +53,9 @@ class RedcapProjectToken:
     available_data_access_groups: list[dict[str, Any]] = field(default_factory=list)
     api_import: bool | None = None
     app_admin: bool | None = None  # named in the module's App administrators setting
+    # The AI service the module set for the project, without its access key (that is in the
+    # secrets file); None when the module has not said (an older module, or no module).
+    ai_service: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any] | None) -> "RedcapProjectToken | None":
@@ -76,6 +79,45 @@ class RedcapProjectToken:
             available_data_access_groups=coerce_dag_options(payload.get("available_data_access_groups")),
             api_import=coerce_optional_bool(payload.get("api_import")),
             app_admin=coerce_optional_bool(payload.get("app_admin")),
+            ai_service=coerce_ai_service(payload.get("ai_service")),
+        )
+
+
+@dataclass
+class AiOverrideSettings:
+    """An app administrator's own AI service on this computer, to try a model or a server.
+
+    Same fields as the module's AI service; its access key is in the secrets file.
+    """
+
+    enabled: bool = False
+    protocol: str = "openai_compatible"
+    base_url: str | None = None
+    model: str | None = None
+    max_tokens: int | None = None
+    timeout_seconds: int | None = None
+    context_window: int | None = None
+    temperature: float | None = None
+    thinking: str | None = None
+    structured_output: bool = True
+    request_options: dict[str, Any] | None = None
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any] | None) -> "AiOverrideSettings":
+        payload = payload if isinstance(payload, dict) else {}
+        request_options = payload.get("request_options")
+        return cls(
+            enabled=bool(payload.get("enabled", False)),
+            protocol="ollama" if payload.get("protocol") == "ollama" else "openai_compatible",
+            base_url=coerce_optional_str(payload.get("base_url")),
+            model=coerce_optional_str(payload.get("model")),
+            max_tokens=coerce_optional_positive_int(payload.get("max_tokens")),
+            timeout_seconds=coerce_optional_positive_int(payload.get("timeout_seconds")),
+            context_window=coerce_optional_positive_int(payload.get("context_window")),
+            temperature=coerce_optional_float(payload.get("temperature")),
+            thinking=payload.get("thinking") if payload.get("thinking") in {"on", "off"} else None,
+            structured_output=bool(payload.get("structured_output", True)),
+            request_options=dict(request_options) if isinstance(request_options, dict) else None,
         )
 
 
@@ -135,6 +177,7 @@ class AppSettings:
     inference: InferenceSettings = field(default_factory=InferenceSettings)
     redcap: RedcapSettings = field(default_factory=RedcapSettings)
     ui: UISettings = field(default_factory=UISettings)
+    ai_override: AiOverrideSettings = field(default_factory=AiOverrideSettings)
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any] | None) -> "AppSettings":
@@ -149,6 +192,7 @@ class AppSettings:
             inference=InferenceSettings.from_dict(payload.get("inference")),
             redcap=RedcapSettings.from_dict(payload.get("redcap")),
             ui=UISettings.from_dict(payload.get("ui")),
+            ai_override=AiOverrideSettings.from_dict(payload.get("ai_override")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -317,3 +361,54 @@ def coerce_dag_options(value: Any) -> list[dict[str, Any]]:
             }
         )
     return options
+
+
+def coerce_optional_positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = int(str(value).strip())
+    except ValueError:
+        return None
+    return number if number > 0 else None
+
+
+def coerce_optional_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def coerce_ai_service(value: Any) -> dict[str, Any] | None:
+    """The module's AI service as kept with a project: known fields only, never the access key."""
+    if not isinstance(value, dict):
+        return None
+    configured = coerce_optional_bool(value.get("configured")) is True
+    service: dict[str, Any] = {
+        "configured": configured,
+        "source": "project" if value.get("source") == "project" else "system",
+    }
+    if not configured:
+        return service
+    request_options = value.get("request_options")
+    service.update(
+        {
+            "protocol": "ollama" if value.get("protocol") == "ollama" else "openai_compatible",
+            "base_url": coerce_optional_str(value.get("base_url")),
+            "model": coerce_optional_str(value.get("model")),
+            "structured_output": coerce_optional_bool(value.get("structured_output")) is not False,
+            "temperature": coerce_optional_float(value.get("temperature")),
+            "max_tokens": coerce_optional_positive_int(value.get("max_tokens")),
+            "timeout_seconds": coerce_optional_positive_int(value.get("timeout_seconds")),
+            "context_window": coerce_optional_positive_int(value.get("context_window")),
+            "thinking": value.get("thinking") if value.get("thinking") in {"on", "off"} else None,
+            "request_options": dict(request_options) if isinstance(request_options, dict) else None,
+            "has_key": bool(value.get("has_key") or value.get("access_key")),
+        }
+    )
+    if not service["base_url"] or not service["model"]:
+        return {"configured": False, "source": service["source"]}
+    return service

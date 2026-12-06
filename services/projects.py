@@ -17,7 +17,7 @@ from redcap_client import RedcapClient, has_redcap_user_context_value, load_redc
 from release_profile import app_version
 from services.errors import ServiceError
 from services.redcap_errors import redcap_error_text
-from settings_store import RedcapProjectToken
+from settings_store import RedcapProjectToken, coerce_ai_service
 
 NO_DAG_ID = "__none__"
 TOKEN_PATTERN = re.compile(r"[0-9A-Fa-f]{32}")
@@ -48,9 +48,36 @@ def connection_error(exc: Exception, failed: str = "REDCap bağlantısı kurulam
     return ServiceError(f"{failed}: {redcap_error_text(raw)}", code=code)
 
 
-def apply_user_context_to_project_token(project: RedcapProjectToken, context: Any) -> None:
+def ai_key_secret_name(project_id: str) -> str:
+    """Where the access key of the project's AI service (set in the module) is kept."""
+    return f"llm_ai_key_{project_id}"
+
+
+def store_project_ai_service(project: RedcapProjectToken, ai: Any, secrets_store: Any) -> None:
+    """Keep the module's AI service with the project; its access key goes to the secrets file."""
+    service = coerce_ai_service(ai)
+    project.ai_service = service
+    if secrets_store is None:
+        return
+    secret_name = ai_key_secret_name(project.project_id)
+    key = ""
+    if isinstance(ai, dict) and service is not None and service.get("configured"):
+        key = str(ai.get("access_key") or "").strip()
+    if key:
+        if secrets_store.get(secret_name) != key:
+            secrets_store.set(secret_name, key)
+    elif secrets_store.get(secret_name):
+        secrets_store.delete(secret_name)
+
+
+def apply_user_context_to_project_token(project: RedcapProjectToken, context: Any, secrets_store: Any = None) -> None:
     if context is None:
         return
+    # Only the module's own answer says anything about AI; REDCap's API (used when the module
+    # cannot be reached) does not, and must not undo what the module said before.
+    ai = getattr(context, "ai", None)
+    if ai is not None:
+        store_project_ai_service(project, ai, secrets_store)
     project.username = getattr(context, "username", None)
     project.data_access_group_id = getattr(context, "data_access_group_id", None)
     project.data_access_group = getattr(context, "data_access_group", None)
@@ -349,7 +376,7 @@ class ProjectService:
             project_name=project.project_title,
             token_secret_name=secret_name,
         )
-        apply_user_context_to_project_token(token, checked["context"])
+        apply_user_context_to_project_token(token, checked["context"], self.runtime.secrets_store)
         upsert_project_token(redcap.saved_project_tokens, token)
         self._select(token)
         self.settings.first_run_completed = True
@@ -389,6 +416,7 @@ class ProjectService:
             raise ServiceError("Bu proje kayıtlı projeler arasında yok.", code="unknown_project")
         redcap.saved_project_tokens = [item for item in redcap.saved_project_tokens if item is not project]
         self.runtime.secrets_store.delete(project.token_secret_name)
+        self.runtime.secrets_store.delete(ai_key_secret_name(project.project_id))
         if redcap.selected_project_id == project.project_id:
             replacement = redcap.saved_project_tokens[0] if redcap.saved_project_tokens else None
             if replacement is not None:
@@ -482,6 +510,6 @@ class ProjectService:
     def _store_user_context(self, project_id: str, context: Any) -> None:
         for item in self.settings.redcap.saved_project_tokens:
             if item.project_id == str(project_id):
-                apply_user_context_to_project_token(item, context)
+                apply_user_context_to_project_token(item, context, self.runtime.secrets_store)
                 self.runtime.settings_store.save(self.settings)
                 return

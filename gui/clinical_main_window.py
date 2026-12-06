@@ -18,6 +18,7 @@ from redcap_client import (
 )
 from settings_store import RedcapProjectToken
 from services.projects import (  # noqa: F401 - re-exported for older callers and tests
+    ai_key_secret_name,
     apply_user_context_to_project_token,
     build_redcap_token_secret_name,
     normalize_dag_option,
@@ -447,7 +448,7 @@ class ClinicalMainWindow:
         for item in self.runtime.settings.redcap.saved_project_tokens:
             if item.project_id != str(project_id):
                 continue
-            apply_user_context_to_project_token(item, context)
+            apply_user_context_to_project_token(item, context, self.runtime.secrets_store)
             updated = True
             break
         if updated:
@@ -1403,7 +1404,7 @@ class ClinicalRedcapPage:
             project_name=project.project_title,
             token_secret_name=token_secret_name,
         )
-        apply_user_context_to_project_token(project_token, self.validated_user_context)
+        apply_user_context_to_project_token(project_token, self.validated_user_context, self.runtime.secrets_store)
         upsert_project_token(
             settings.redcap.saved_project_tokens,
             project_token,
@@ -1542,6 +1543,7 @@ class ClinicalRedcapPage:
             item for item in settings.redcap.saved_project_tokens if item.project_id != project.project_id
         ]
         self.runtime.secrets_store.delete(project.token_secret_name)
+        self.runtime.secrets_store.delete(ai_key_secret_name(project.project_id))
 
         replacement = settings.redcap.saved_project_tokens[0] if settings.redcap.saved_project_tokens else None
         if replacement is not None:

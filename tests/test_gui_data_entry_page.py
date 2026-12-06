@@ -778,7 +778,8 @@ class GuiDataEntryPageTests(unittest.TestCase):
                     "model": "qwen/qwen3.5-9b",
                 },
                 "release": {"profile": "user"},
-            }
+            },
+            settings=AppSettings(),
         )
 
         scoped = build_data_entry_ai_config(

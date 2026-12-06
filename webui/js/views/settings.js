@@ -1,15 +1,14 @@
 import { html, useState, useEffect } from "../lib.js";
 import { icon } from "../icons.js";
-import { api, data as D, desktop } from "../api.js";
+import { api, desktop } from "../api.js";
 import { useStore, toast, go, openModal, closeModal, set, bump } from "../store.js";
-import { Seg, Modal, confirmBox, editRules, ruleSummary, errorText, fmtWhen } from "../ui.js";
+import { Seg, Modal, Combo, confirmBox, editRules, ruleSummary, errorText, fmtWhen } from "../ui.js";
 import { runSync } from "./records.js";
 
-// The AI model and scan instructions belong with document import and move together with it.
 const SECTIONS = [
   { code: "redcap", label: "REDCap bağlantısı", icon: "database", ported: true },
-  { code: "model", label: "Yapay zekâ modeli", icon: "chip" },
-  { code: "rules", label: "Alanlar ve talimatlar", icon: "rules" },
+  { code: "model", label: "Yapay zekâ", icon: "chip", ported: true },
+  { code: "rules", label: "Alanlar ve talimatlar", icon: "rules", ported: true },
   { code: "app", label: "Uygulama", icon: "app", ported: true },
 ];
 
@@ -17,14 +16,14 @@ export function SettingsView() {
   const [sec, setSec] = useState("redcap");
   const sections = SECTIONS.filter((s) => s.ported || !desktop);
   return html`<div class="page"><div class="page-in">
-    <div class="page-head"><div><h1>Ayarlar</h1><p class="sub">${desktop ? "REDCap bağlantıları ve uygulama bilgileri." : "Bağlantılar, yapay zekâ ve uygulama tercihleri."}</p></div></div>
+    <div class="page-head"><div><h1>Ayarlar</h1><p class="sub">REDCap bağlantıları, yapay zekâ sunucusu, talimatlar ve uygulama bilgileri.</p></div></div>
     <div class="settings">
       <nav class="subnav" aria-label="Ayar bölümleri">
         ${sections.map((s) => html`<button aria-current=${sec === s.code} onClick=${() => setSec(s.code)}>${icon(s.icon)} ${s.label}</button>`)}
       </nav>
       <div class="stack">
         ${sec === "redcap" && html`<${RedcapSettings} />`}
-        ${sec === "model" && html`<${ModelSettings} />`}
+        ${sec === "model" && html`<${AiSettings} />`}
         ${sec === "rules" && html`<${RuleSettings} />`}
         ${sec === "app" && html`<${AppSettings} />`}
       </div>
@@ -167,67 +166,183 @@ function RedcapSettings() {
     </section>`}`;
 }
 
-function ModelSettings() {
-  const [m, setM] = useState({ ...D.LLM_SETTINGS });
-  const [busy, setBusy] = useState(false);
-  const upd = (k, v) => setM({ ...m, [k]: v });
-  const PROVIDERS = [
-    { code: "gateway", label: "Kurum ağ geçidi" },
-    { code: "local_ollama", label: "Bu bilgisayarda (Ollama)" },
-    { code: "remote_ollama", label: "Ağdaki Ollama" },
-    { code: "openai_compatible", label: "OpenAI uyumlu servis" },
-  ];
-  const urlKey = { gateway: "gatewayUrl", local_ollama: "localUrl", remote_ollama: "remoteUrl", openai_compatible: "apiUrl" }[m.provider];
-  return html`<section class="panel">
-    <header class="panel-h"><div><h2>Yapay zekâ modeli</h2><p class="sub">Belgelerden veri çıkaran açık kaynaklı model ve bağlantısı.</p></div>
-      <span class="badge b-brand">Gelişmiş</span></header>
-    <div class="panel-b">
-      <div class="fld"><span class="lab">Model nerede çalışıyor?</span><${Seg} label="Sağlayıcı" value=${m.provider} onChange=${(v) => upd("provider", v)} options=${PROVIDERS} /></div>
-      <div class="form-grid">
-        <div class="fld"><label for="m-url">Adres</label><input id="m-url" class="input" value=${m[urlKey]} onInput=${(e) => upd(urlKey, e.target.value)} placeholder="https://…" /></div>
-        <div class="fld"><label for="m-model">Model adı</label><input id="m-model" class="input" style="font-family:var(--mono)" value=${m.model} onInput=${(e) => upd("model", e.target.value)} /></div>
+// The AI service is set in the REDCap module (system-wide or for the project) and reaches
+// every computer with the user context. App administrators may try another one here, on
+// this computer only.
+const SOURCE_TEXT = {
+  override: "Bu bilgisayardaki yönetici deneme ayarı",
+  app: "Uygulamanın yerleşik ayarı",
+  none: "Ayarlanmamış",
+};
+const sourceText = (st) => (st.source === "module"
+  ? (st.scope === "project" ? "REDCap modülü · bu projeye özel" : "REDCap modülü · tüm projeler")
+  : SOURCE_TEXT[st.source]);
+const seconds = (ms) => (ms / 1000).toFixed(1).replace(".", ",");
+
+function testResultText(r) {
+  const text = `Sunucu ${seconds(r.latencyMs)} saniyede yanıt verdi`;
+  return r.answered ? `${text}.` : `${text}, ancak yanıt beklenen biçimde değildi. Model yapılandırılmış çıktıyı desteklemiyor olabilir.`;
+}
+
+function AiSettings() {
+  const [st, setSt] = useState(null);
+  const [busy, setBusy] = useState("");
+  const [result, setResult] = useState(null);
+  const load = () => api.aiStatus().then(setSt, (err) => toast(errorText(err), "danger"));
+  useEffect(() => { load(); }, []);
+  const refresh = async () => {
+    setBusy("refresh");
+    try {
+      const changed = await api.refreshContext();
+      await load();
+      if (changed) api.session().then((fresh) => set({ session: fresh }), () => {});
+      toast(changed ? "Ayarlar REDCap'ten yeniden alındı." : "REDCap'e ulaşılamadı; kayıtlı ayar kullanılıyor.", changed ? "ok" : "warn");
+    } catch (err) { toast(errorText(err), "danger"); }
+    setBusy("");
+  };
+  const test = async () => {
+    setBusy("test"); setResult(null);
+    try { setResult({ ok: true, text: testResultText(await api.testModel()) }); }
+    catch (err) { setResult({ ok: false, text: errorText(err) }); }
+    setBusy("");
+  };
+  if (!st) return html`<section class="panel"><div class="panel-b muted">Yükleniyor…</div></section>`;
+  return html`
+    <section class="panel">
+      <header class="panel-h"><div><h2>Yapay zekâ sunucusu</h2><p class="sub">Belgelerden form doldururken belge metni bu sunucuya gönderilir. Sunucu ve model REDCap'teki TC Identity Guard modülünün ayarlarından yönetilir; değişiklik bir sonraki bağlantıda bu bilgisayara gelir.</p></div>
+        <button class="btn" disabled=${!!busy} onClick=${refresh}>${icon("sync")} ${busy === "refresh" ? "Alınıyor…" : "REDCap'ten yenile"}</button></header>
+      <div class="panel-b">
+        ${!st.ready && html`<div class="notice warn" style="margin:0">${icon("alert")}<div class="txt"><strong>Yapay zekâ kullanılamıyor</strong><span> ${st.message}</span></div></div>`}
+        ${st.ready && html`<dl class="kv">
+          <dt>Ayarın kaynağı</dt><dd>${sourceText(st)}</dd>
+          <dt>Sunucu türü</dt><dd>${st.protocol}</dd>
+          <dt>Sunucu</dt><dd style="font-family:var(--mono);overflow-wrap:anywhere">${st.server}</dd>
+          <dt>Model</dt><dd style="font-family:var(--mono);overflow-wrap:anywhere">${st.model}</dd>
+        </dl>`}
+        ${st.source === "app" && html`<p class="help" style="margin-top:12px">REDCap modülü bu proje için henüz yapay zekâ ayarı göndermiyor; uygulamanın yerleşik test ayarı kullanılıyor. Modül güncellendiğinde onun ayarı geçerli olur.</p>`}
+        ${st.source === "override" && html`<p class="help" style="margin-top:12px">REDCap modülündeki ayar bu bilgisayarda devre dışı. Aşağıdan “Modülün ayarına dön” ile geri alabilirsiniz.</p>`}
+        ${st.ready && html`<div style="display:flex;gap:12px;margin-top:16px;align-items:center;flex-wrap:wrap">
+          <button class="btn" disabled=${!!busy} onClick=${test}>${busy === "test" ? "Deneniyor…" : "Bağlantıyı dene"}</button>
+          ${result && html`<span role="status" class=${result.ok ? "" : "danger-text"} style=${result.ok ? "color:var(--ok)" : "color:var(--danger)"}>${result.text}</span>`}
+        </div>
+        <p class="help" style="margin-top:8px">Deneme, hasta verisi içermeyen kısa bir istek gönderir.</p>`}
       </div>
-      ${m.provider === "openai_compatible" && html`<div class="fld"><label for="m-key">API anahtarı</label><input id="m-key" class="input w-m" type="password" placeholder="Kayıtlı anahtar korunur" /></div>`}
+    </section>
+    ${st.isAdmin && html`<${AiOverride} status=${st} onChange=${(next) => { setSt(next); setResult(null); }} />`}`;
+}
+
+const THINKING = [
+  { code: "", label: "Sunucu karar versin" },
+  { code: "off", label: "Kapalı" },
+  { code: "on", label: "Açık" },
+];
+
+function overrideDraft(o) {
+  return {
+    protocol: o.protocol || "openai_compatible", base_url: o.baseUrl || "", model: o.model || "",
+    max_tokens: o.maxTokens ?? "", timeout_seconds: o.timeoutSeconds ?? "", context_window: o.contextWindow ?? "",
+    temperature: o.temperature ?? "", thinking: o.thinking || "", structured_output: o.structuredOutput !== false,
+    request_options: o.requestOptions || "", key: "", clear_key: false,
+  };
+}
+
+// An app administrator's own AI service on this computer, to try a model or a server
+// before it is set for everyone in the module.
+function AiOverride({ status, onChange }) {
+  const o = status.override;
+  const [d, setD] = useState(() => overrideDraft(o));
+  const [busy, setBusy] = useState("");
+  const [result, setResult] = useState(null);
+  const upd = (k, v) => { setD((cur) => ({ ...cur, [k]: v })); setResult(null); };
+  const ollama = d.protocol === "ollama";
+  const run = async (what, fn) => {
+    setBusy(what);
+    try { await fn(); } catch (err) { setResult({ ok: false, text: errorText(err) }); }
+    setBusy("");
+  };
+  const test = () => run("test", async () => { setResult(null); setResult({ ok: true, text: testResultText(await api.testModel(d)) }); });
+  const save = () => run("save", async () => {
+    const next = await api.aiSaveOverride({ ...d, enabled: true });
+    setD(overrideDraft(next.override));
+    onChange(next);
+    toast("Bu bilgisayarda yönetici deneme ayarı kullanılıyor.", "ok");
+  });
+  const useModule = () => run("off", async () => {
+    onChange(await api.aiUseOverride(false));
+    toast("Bu bilgisayar yeniden REDCap modülünün ayarını kullanıyor.", "ok");
+  });
+  const num = (k, label, unit, help) => html`<div class="fld"><label for=${"ov-" + k}>${label}</label>
+    <div class="unit"><input id=${"ov-" + k} class="input" inputmode="numeric" value=${d[k]} onInput=${(e) => upd(k, e.target.value.replace(/[^0-9]/g, ""))} placeholder=${help} /><span>${unit}</span></div></div>`;
+  return html`<section class="panel">
+    <header class="panel-h"><div><h2>Bu bilgisayarda başka bir sunucu dene</h2><p class="sub">Yalnızca uygulama yöneticileri görür. Bir modeli herkes için REDCap'te ayarlamadan önce burada deneyin; ayar yalnızca bu bilgisayarda geçerlidir.</p></div>
+      <span class=${"badge " + (o.enabled ? "b-warn" : "b-brand")}>${o.enabled ? "Kullanılıyor" : "Yönetici"}</span></header>
+    <div class="panel-b">
+      <div class="notice warn" style="margin:0 0 16px">${icon("alert")}<div class="txt"><span>Belgelerdeki hasta bilgileri bu sunucuya gönderilir. Yalnızca kurumunuzun denetimindeki sunucuları kullanın.</span></div></div>
+      <div class="fld"><span class="lab">Sunucu türü</span><${Seg} label="Sunucu türü" value=${d.protocol} onChange=${(v) => upd("protocol", v)}
+        options=${[{ code: "openai_compatible", label: "OpenAI uyumlu (vLLM, llama.cpp, ağ geçidi)" }, { code: "ollama", label: "Ollama" }]} /></div>
+      <div class="form-grid">
+        <div class="fld"><label for="ov-url">Sunucu adresi</label><input id="ov-url" class="input" style="font-family:var(--mono)" value=${d.base_url} onInput=${(e) => upd("base_url", e.target.value)} placeholder=${ollama ? "http://10.0.0.5:11434" : "http://10.0.0.5:8000/v1"} /></div>
+        <div class="fld"><label for="ov-model">Model adı</label><input id="ov-model" class="input" style="font-family:var(--mono)" value=${d.model} onInput=${(e) => upd("model", e.target.value)} placeholder=${ollama ? "gemma3:27b" : "qwen3-32b"} /></div>
+      </div>
+      <div class="fld"><label for="ov-key">Erişim anahtarı <span class="muted">(sunucu istiyorsa)</span></label>
+        <input id="ov-key" class="input w-m" type="password" autocomplete="off" value=${d.key} disabled=${d.clear_key} onInput=${(e) => upd("key", e.target.value)} placeholder=${o.hasKey ? "Kayıtlı anahtar korunur" : ""} />
+        ${o.hasKey && html`<label class="check"><input type="checkbox" checked=${d.clear_key} onChange=${(e) => { upd("clear_key", e.target.checked); if (e.target.checked) upd("key", ""); }} /> Kayıtlı anahtarı sil</label>`}</div>
       <details class="adv"><summary>Ayrıntılı ayarlar</summary>
         <div class="form-grid">
-          <div class="fld"><label for="m-temp">Sıcaklık (temperature)</label><input id="m-temp" class="input w-s" type="number" step="0.1" min="0" max="2" value=${m.temperature} onInput=${(e) => upd("temperature", +e.target.value)} /><span class="help">0 en tutarlı sonuçları verir.</span></div>
-          <div class="fld"><label for="m-tok">En fazla yanıt uzunluğu</label><div class="unit"><input id="m-tok" class="input" type="number" value=${m.maxTokens} onInput=${(e) => upd("maxTokens", +e.target.value)} /><span>token</span></div></div>
-          <div class="fld"><label for="m-to">Zaman aşımı</label><div class="unit"><input id="m-to" class="input" type="number" value=${m.timeout} onInput=${(e) => upd("timeout", +e.target.value)} /><span>saniye</span></div></div>
-          <div class="fld"><label for="m-ctx">Bağlam penceresi (num_ctx)</label><div class="unit"><input id="m-ctx" class="input" type="number" value=${m.numCtx} onInput=${(e) => upd("numCtx", +e.target.value)} /><span>token</span></div></div>
+          ${num("max_tokens", "En uzun yanıt", "token", "8192")}
+          ${num("timeout_seconds", "Bekleme süresi", "saniye", "600")}
+          ${ollama && num("context_window", "Bağlam penceresi (num_ctx)", "token", "modelin varsayılanı")}
+          <div class="fld"><label for="ov-temp">Sıcaklık</label><input id="ov-temp" class="input w-s" inputmode="decimal" value=${d.temperature} onInput=${(e) => upd("temperature", e.target.value.replace(",", "."))} placeholder="0" /><span class="help">0 en tutarlı sonucu verir.</span></div>
+          <div class="fld"><label for="ov-think">Düşünme</label><select id="ov-think" class="input" value=${d.thinking} onChange=${(e) => upd("thinking", e.target.value)}>${THINKING.map((t) => html`<option value=${t.code}>${t.label}</option>`)}</select></div>
         </div>
-        <label class="check"><input type="checkbox" checked=${m.jsonSchema} onChange=${(e) => upd("jsonSchema", e.target.checked)} /> Yanıtı JSON şemasıyla sınırla</label>
-        <label class="check"><input type="checkbox" checked=${m.thinking} onChange=${(e) => upd("thinking", e.target.checked)} /> Düşünme modunu aç <span class="muted">(daha yavaş; bazı modellerde boş yanıta yol açabilir)</span></label>
+        ${!ollama && html`<label class="check"><input type="checkbox" checked=${d.structured_output} onChange=${(e) => upd("structured_output", e.target.checked)} /> Yanıtı JSON şemasıyla sınırla <span class="muted">(sunucu desteklemiyorsa kapatın)</span></label>`}
+        <div class="fld"><label for="ov-opts">İsteğe eklenecek alanlar (JSON)</label>
+          <textarea id="ov-opts" class="input" rows="3" style="font-family:var(--mono)" value=${d.request_options} onInput=${(e) => upd("request_options", e.target.value)} placeholder='{"chat_template_kwargs": {"enable_thinking": false}}'></textarea>
+          <span class="help">Gelişmiş: sunucuya özel seçenekler. Boş bırakılabilir.</span></div>
       </details>
-      <div style="display:flex;gap:10px;margin-top:18px;flex-wrap:wrap">
-        <button class="btn" disabled=${busy} onClick=${async () => { setBusy(true); const r = await api.testModel(); setBusy(false); toast(`Model yanıt verdi (${(r.latencyMs / 1000).toFixed(1).replace(".", ",")} sn).`, "ok"); }}>${busy ? "Deneniyor…" : "Bağlantıyı dene"}</button>
-        <button class="btn primary" onClick=${() => toast("Model ayarları kaydedildi.", "ok")}>Kaydet</button>
+      ${result && html`<p role="status" style=${"margin-top:14px;color:var(--" + (result.ok ? "ok" : "danger") + ")"}>${result.text}</p>`}
+      <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap">
+        <button class="btn" disabled=${!!busy} onClick=${test}>${busy === "test" ? "Deneniyor…" : "Bu ayarı dene"}</button>
+        <button class="btn primary" disabled=${!!busy} onClick=${save}>${busy === "save" ? "Kaydediliyor…" : o.enabled ? "Kaydet" : "Kaydet ve kullan"}</button>
+        ${o.enabled && html`<button class="btn ghost" disabled=${!!busy} onClick=${useModule}>Modülün ayarına dön</button>`}
       </div>
     </div>
   </section>`;
 }
 
+// Extra fields: fields the AI looks for in documents that are not in the REDCap dictionary.
+// They stay in the project file on this computer and never go to REDCap.
 const FIELD_TYPES = [
-  { code: "text", label: "Metin" }, { code: "textarea", label: "Uzun metin" }, { code: "radio", label: "Tek seçim" },
-  { code: "dropdown", label: "Açılır liste" }, { code: "checkbox", label: "Çoklu seçim" }, { code: "yesno", label: "Evet / Hayır" },
+  { code: "text", label: "Metin" }, { code: "radio", label: "Tek seçim" }, { code: "dropdown", label: "Açılır liste" },
+  { code: "checkbox", label: "Çoklu seçim" }, { code: "yesno", label: "Evet / Hayır" },
 ];
+const CHOICE_TYPES = ["radio", "dropdown", "checkbox", "yesno"];
 
-function ExtraFieldModal({ field }) {
-  const [f, setF] = useState(field || { form: "hasta_bilgileri", name: "", label: "", type: "text", note: "", choices: [] });
-  const upd = (k, v) => setF({ ...f, [k]: v });
-  const needsChoices = ["radio", "dropdown", "checkbox"].includes(f.type);
+function ExtraFieldModal({ field, forms }) {
+  const [f, setF] = useState(() => field ? { ...field, choices: [...(field.choices || [])] } : { form: forms[0]?.name || "", name: "", label: "", type: "text", note: "", choices: [] });
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const upd = (k, v) => { setF((cur) => ({ ...cur, [k]: v })); setError(""); };
+  const needsChoices = CHOICE_TYPES.includes(f.type);
   const choices = f.choices || [];
-  const ok = f.name && f.label && (!needsChoices || choices.some((c) => c.code && c.label));
+  const save = async () => {
+    setBusy(true);
+    try { closeModal(await api.saveExtraField(field ? field.name : null, { ...f, choices: needsChoices ? choices : [] })); }
+    catch (err) { setError(errorText(err)); setBusy(false); }
+  };
+  const ok = f.name && f.label && f.form;
   return html`<${Modal} wide title=${field ? "Ek alanı düzenle" : "Ek alan ekle"} onClose=${() => closeModal(null)}
-    footer=${html`<button class="btn ghost" onClick=${() => closeModal(null)}>Vazgeç</button><button class="btn primary" disabled=${!ok} onClick=${() => closeModal(f)}>Kaydet</button>`}>
-    <p>Ek alanlar REDCap sözlüğünde olmayan, yalnızca bu proje dosyasında tutulan alanlardır.</p>
+    footer=${html`<button class="btn ghost" onClick=${() => closeModal(null)}>Vazgeç</button><button class="btn primary" disabled=${!ok || busy} onClick=${save}>${busy ? "Kaydediliyor…" : "Kaydet"}</button>`}>
+    <p>Ek alanlar REDCap sözlüğünde olmayan, yapay zekânın belgelerde aramasını istediğiniz alanlardır. Yalnızca bu bilgisayardaki proje dosyasında tutulur, REDCap'e gönderilmez.</p>
     <div class="form-grid">
-      <div class="fld"><label for="ef-form">Form</label><select id="ef-form" class="input" value=${f.form} onChange=${(e) => upd("form", e.target.value)}>${Object.entries(D.FORMS).map(([k, v]) => html`<option value=${k}>${v.label}</option>`)}</select></div>
+      <div class="fld"><label for="ef-form">Form</label><select id="ef-form" class="input" value=${f.form} onChange=${(e) => upd("form", e.target.value)}>${forms.map((x) => html`<option value=${x.name}>${x.label}</option>`)}</select></div>
       <div class="fld"><label for="ef-type">Alan tipi</label><select id="ef-type" class="input" value=${f.type} onChange=${(e) => upd("type", e.target.value)}>${FIELD_TYPES.map((t) => html`<option value=${t.code}>${t.label}</option>`)}</select></div>
       <div class="fld"><label for="ef-name">Alan adı (değişken)</label><input id="ef-name" class="input" style="font-family:var(--mono)" value=${f.name} onInput=${(e) => upd("name", e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, "_"))} /></div>
       <div class="fld"><label for="ef-label">Etiket</label><input id="ef-label" class="input" value=${f.label} onInput=${(e) => upd("label", e.target.value)} /></div>
     </div>
-    <div class="fld"><label for="ef-note">Not</label><input id="ef-note" class="input" value=${f.note} onInput=${(e) => upd("note", e.target.value)} /></div>
+    <div class="fld"><label for="ef-note">Not <span class="muted">(yapay zekâya ipucu)</span></label><textarea id="ef-note" class="input" rows="2" value=${f.note} onInput=${(e) => upd("note", e.target.value)}></textarea></div>
     ${needsChoices && html`<div class="fld"><span class="lab">Seçenekler</span>
+      ${f.type === "yesno" && !choices.length && html`<span class="help">Boş bırakırsanız 1 = Evet, 0 = Hayır kullanılır.</span>`}
       ${choices.map((c, i) => html`<div style="display:flex;gap:8px">
         <input class="input w-s" aria-label="Kod" placeholder="Kod" value=${c.code} onInput=${(e) => upd("choices", choices.map((x, j) => (j === i ? { ...x, code: e.target.value } : x)))} />
         <input class="input" aria-label="Etiket" placeholder="Etiket" value=${c.label} onInput=${(e) => upd("choices", choices.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))} />
@@ -235,33 +350,76 @@ function ExtraFieldModal({ field }) {
       </div>`)}
       <button class="btn sm" style="justify-self:start" onClick=${() => upd("choices", [...choices, { code: String(choices.length + 1), label: "" }])}>${icon("plus")} Seçenek ekle</button>
     </div>`}
+    ${error && html`<p role="alert" style="color:var(--danger);margin-top:12px">${error}</p>`}
+  <//>`;
+}
+
+function FieldRulePicker({ fields }) {
+  const [code, setCode] = useState("");
+  return html`<${Modal} title="Alan talimatı ekle" onClose=${() => closeModal(null)}
+    footer=${html`<button class="btn ghost" onClick=${() => closeModal(null)}>Vazgeç</button><button class="btn primary" disabled=${!code} onClick=${() => closeModal(fields.find((x) => x.code === code))}>Devam</button>`}>
+    <div class="fld"><label for="frp">Hangi alan için?</label><${Combo} id="frp" value=${code} options=${fields} onChange=${setCode} placeholder="Alan adı ya da etiketiyle arayın" /></div>
   <//>`;
 }
 
 function RuleSettings() {
-  const [, force] = useState(0);
-  const [extras, setExtras] = useState(D.EXTRA_FIELDS);
-  const fieldRules = Object.entries(D.RULES.fields);
+  const ses = useStore().session;
+  const [st, setSt] = useState(null);
+  const [failed, setFailed] = useState("");
+  useEffect(() => {
+    if (!ses.connected) return;
+    api.rulesState().then(setSt, (err) => setFailed(errorText(err)));
+  }, [ses.project?.id]);
+  if (!ses.connected) return html`<section class="panel"><div class="panel-b muted">Önce bir REDCap projesi bağlayın.</div></section>`;
+  if (failed) return html`<section class="panel"><div class="panel-b"><div class="notice danger" style="margin:0">${icon("alert")}<div class="txt"><span>${failed}</span></div></div></div></section>`;
+  if (!st) return html`<section class="panel"><div class="panel-b muted">Yükleniyor…</div></section>`;
+  const apply = async (fn, msg) => {
+    try { setSt(await fn()); if (msg) toast(msg, "ok"); } catch (err) { toast(errorText(err), "danger"); }
+  };
+  const editForm = async (f) => {
+    const p = await editRules(f.label + " formu", f.rule || {});
+    if (p) apply(() => api.saveFormRule(f.name, p), "Talimat kaydedildi.");
+  };
+  const editField = async (name, label, rule) => {
+    const p = await editRules(label + " alanı", rule || {});
+    if (p) apply(() => api.saveFieldRule(name, p), "Talimat kaydedildi.");
+  };
+  const pickField = async () => {
+    const options = [...st.fields, ...st.extras.map((x) => ({ code: x.name, label: `${x.label} · ek alan`, hint: x.name }))];
+    const f = await openModal(FieldRulePicker, { fields: options });
+    if (f) editField(f.code, f.label, st.fieldRules.find((r) => r.name === f.code)?.rule);
+  };
+  const formLabel = Object.fromEntries(st.forms.map((f) => [f.name, f.label]));
+  const removeExtra = async (x) => {
+    const answer = await confirmBox({ title: "Ek alanı sil", body: `“${x.label}” ek alanı ve varsa talimatı bu projeden silinsin mi?`, ok: "Sil", tone: "danger" });
+    if (answer === "ok") apply(() => api.removeExtraField(x.name), "Ek alan silindi.");
+  };
   return html`
     <section class="panel">
-      <header class="panel-h"><div><h2>Yapay zekâ talimatları</h2><p class="sub">Belge taramasında hangi değerin seçileceğini form veya alan bazında yönlendirin.</p></div><span class="badge b-brand">Gelişmiş</span></header>
+      <header class="panel-h"><div><h2>Yapay zekâ talimatları</h2><p class="sub">Belgelerden doldururken hangi değerin seçileceğini form ya da alan bazında yönlendirin. Talimatlar bu bilgisayardaki proje dosyasında tutulur.</p></div></header>
       <table class="data"><thead><tr><th>Form</th><th>Talimat</th><th></th></tr></thead><tbody>
-        ${Object.entries(D.FORMS).map(([k, v]) => html`<tr><td><strong>${v.label}</strong></td><td class="muted">${ruleSummary(D.RULES.forms[k]) || "Proje varsayılanı"}</td>
-          <td style="text-align:right"><button class="btn sm" onClick=${async () => { const p = await editRules(v.label + " formu", D.RULES.forms[k] || {}); if (p) { D.RULES.forms[k] = p; force((n) => n + 1); toast("Talimat kaydedildi.", "ok"); } }}>Düzenle</button></td></tr>`)}
+        ${st.forms.map((f) => html`<tr><td><strong>${f.label}</strong></td><td class="muted">${ruleSummary(f.rule) || "Proje varsayılanı"}</td>
+          <td style="text-align:right;white-space:nowrap"><button class="btn sm" onClick=${() => editForm(f)}>Düzenle</button>
+            ${f.rule && html` <button class="btn sm ghost" onClick=${() => apply(() => api.saveFormRule(f.name, null), "Talimat kaldırıldı.")}>Kaldır</button>`}</td></tr>`)}
       </tbody></table>
-      ${fieldRules.length > 0 && html`<div class="panel-b"><span class="lab" style="font-weight:600">Alanlara özel talimatlar</span>
-        <ul class="files">${fieldRules.map(([name, p]) => html`<li>${icon("rules")}<span><strong>${name}</strong> · ${ruleSummary(p)}</span>
-          <button class="btn sm ghost" onClick=${async () => { const r = await editRules(name + " alanı", p); if (r) { D.RULES.fields[name] = r; force((n) => n + 1); } }}>Düzenle</button></li>`)}</ul>
-        <p class="help" style="margin-top:8px">Alan talimatı eklemek için belge aktarımında “Çıkarılacak bilgiler” adımını kullanın.</p></div>`}
+      <div class="panel-b"><div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+          <span class="lab" style="font-weight:600">Alanlara özel talimatlar</span>
+          <button class="btn sm" onClick=${pickField}>${icon("plus")} Alan talimatı ekle</button></div>
+        ${st.fieldRules.length === 0 && html`<p class="help" style="margin-top:8px">Henüz alana özel talimat yok.</p>`}
+        ${st.fieldRules.length > 0 && html`<ul class="files">${st.fieldRules.map((r) => html`<li>${icon("rules")}<span><strong>${r.label}</strong> · ${ruleSummary(r.rule)}</span>
+          <button class="btn sm ghost" onClick=${() => editField(r.name, r.label, r.rule)}>Düzenle</button>
+          <button class="btn sm ghost" onClick=${() => apply(() => api.saveFieldRule(r.name, null), "Talimat kaldırıldı.")}>Kaldır</button></li>`)}</ul>`}
+      </div>
     </section>
     <section class="panel">
-      <header class="panel-h"><div><h2>Ek alanlar</h2><p class="sub">REDCap sözlüğünde olmayan, yalnızca bu projede kullanılan alanlar.</p></div>
-        <button class="btn" onClick=${async () => { const f = await openModal(ExtraFieldModal, {}); if (f) { setExtras([...extras, f]); toast("Ek alan eklendi.", "ok"); } }}>${icon("plus")} Ek alan ekle</button></header>
-      <table class="data"><thead><tr><th>Alan</th><th>Form</th><th>Tip</th><th></th></tr></thead><tbody>
-        ${extras.map((f, i) => html`<tr><td><strong>${f.label}</strong><small style="font-family:var(--mono)">${f.name}</small></td><td>${D.FORMS[f.form].label}</td><td>${FIELD_TYPES.find((t) => t.code === f.type)?.label}</td>
-          <td style="text-align:right;white-space:nowrap"><button class="btn sm" onClick=${async () => { const r = await openModal(ExtraFieldModal, { field: f }); if (r) setExtras(extras.map((x, j) => (j === i ? r : x))); }}>Düzenle</button>
-          <button class="btn sm ghost danger" onClick=${async () => (await confirmBox({ title: "Ek alanı sil", body: `${f.label} silinsin mi?`, ok: "Sil", tone: "danger" })) === "ok" && setExtras(extras.filter((_, j) => j !== i))}>Sil</button></td></tr>`)}
-      </tbody></table>
+      <header class="panel-h"><div><h2>Ek alanlar</h2><p class="sub">REDCap sözlüğünde olmayan, yapay zekânın belgelerde aramasını istediğiniz alanlar. REDCap'e gönderilmez.</p></div>
+        <button class="btn" onClick=${async () => { const next = await openModal(ExtraFieldModal, { forms: st.forms }); if (next) { setSt(next); toast("Ek alan eklendi.", "ok"); } }}>${icon("plus")} Ek alan ekle</button></header>
+      ${st.extras.length === 0 && html`<div class="panel-b muted">Bu projede ek alan yok.</div>`}
+      ${st.extras.length > 0 && html`<table class="data"><thead><tr><th>Alan</th><th>Form</th><th>Tip</th><th></th></tr></thead><tbody>
+        ${st.extras.map((x) => html`<tr><td><strong>${x.label}</strong><small style="font-family:var(--mono)">${x.name}</small></td><td>${formLabel[x.form] || x.form}</td><td>${FIELD_TYPES.find((t) => t.code === x.type)?.label || x.type}</td>
+          <td style="text-align:right;white-space:nowrap"><button class="btn sm" onClick=${async () => { const next = await openModal(ExtraFieldModal, { field: x, forms: st.forms }); if (next) { setSt(next); toast("Ek alan kaydedildi.", "ok"); } }}>Düzenle</button>
+          <button class="btn sm ghost danger" onClick=${() => removeExtra(x)}>Sil</button></td></tr>`)}
+      </tbody></table>`}
     </section>`;
 }
 

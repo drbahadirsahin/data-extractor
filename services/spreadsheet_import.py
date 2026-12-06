@@ -28,7 +28,8 @@ from gui.i18n import tr
 from llm_provider import API_KEY_PROVIDER_NAMES, can_resolve_api_key
 from llm_settings import default_llm_settings, is_ollama_base_url
 from run_extraction import ExtractionFieldResult
-from services.data_entry import effective_data_entry_llm_settings
+from services.ai import resolve_ai
+from services.data_entry import effective_data_entry_llm_settings, optional_data_entry_llm_settings
 from services.errors import ServiceError
 from services.review import TC_FIELD, ReviewService, mask_tcs_in_text
 from submission_service import build_append_field_name_set, build_field_specs_by_name
@@ -206,6 +207,7 @@ class SpreadsheetImportService:
             "patientColumn": patient_column,
             "labelColumn": label_column,
             "mappings": mappings,
+            "aiReady": resolve_ai(self.runtime).ready,
             "fields": [
                 {
                     "code": name,
@@ -305,7 +307,7 @@ class SpreadsheetImportService:
             repeating_forms=set(bundle.config.repeating_forms or []),
             repeating_events=set(bundle.config.repeating_events or []),
             form_event_map=dict(bundle.config.form_event_map or {}),
-            llm_settings=effective_data_entry_llm_settings(self.runtime, bundle),
+            llm_settings=optional_data_entry_llm_settings(self.runtime, bundle),
         )
         ai_mapped = [
             {"col": m.column_name, "field": m.field_name, "label": (specs[m.field_name].field_label or m.field_name) if m.field_name in specs else m.field_name}

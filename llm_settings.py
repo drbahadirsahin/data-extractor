@@ -73,3 +73,40 @@ def default_llm_settings(runtime: Any) -> dict[str, Any]:
         "think": False,
         "options": {"num_ctx": 32768},
     }
+
+
+def ai_service_llm_settings(service: dict[str, Any], *, key_secret_name: str | None) -> dict[str, Any]:
+    """Provider settings for an AI service as the module (or an administrator's override) sets it.
+
+    The access key never goes into the settings: only the name it is kept under in the
+    secrets file, so the settings can be logged or kept with a run without it.
+    """
+    protocol = "ollama" if service.get("protocol") == "ollama" else "openai_compatible"
+    temperature = service.get("temperature")
+    settings: dict[str, Any] = {
+        "managed_by": "ai_service",  # complete as it is: see run_extraction
+        "provider": protocol,
+        "base_url": str(service.get("base_url") or "").strip().rstrip("/"),
+        "model": str(service.get("model") or "").strip(),
+        "temperature": 0 if temperature is None else temperature,
+        "max_tokens": service.get("max_tokens") or 8192,
+        "timeout_seconds": service.get("timeout_seconds") or 600,
+    }
+    if key_secret_name:
+        settings["api_key_secret_name"] = key_secret_name
+    else:
+        settings["auth"] = "none"
+    thinking = service.get("thinking")
+    request_options = service.get("request_options")
+    if isinstance(request_options, dict) and request_options:
+        settings["extra_body"] = dict(request_options)
+    if protocol == "ollama":
+        settings["stream"] = True
+        settings["think"] = thinking == "on"
+        if service.get("context_window"):
+            settings["options"] = {"num_ctx": service["context_window"]}
+        return settings
+    settings["use_json_schema"] = service.get("structured_output") is not False
+    if thinking in {"on", "off"}:
+        settings["think"] = thinking == "on"
+    return settings

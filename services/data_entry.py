@@ -17,6 +17,8 @@ from data_entry_form_model import DESCRIPTION_EDITOR, READONLY_EDITOR
 from gui.i18n import tr
 from llm_provider import merge_llm_settings
 from release_profile import show_model_settings
+from services.ai import NOT_CONFIGURED_TEXT, resolve_ai
+from services.errors import ServiceError
 from settings_store import RedcapProjectToken
 from workspace_flow import WorkspaceBundle
 
@@ -468,10 +470,25 @@ def build_data_entry_ai_config(
 
 
 def effective_data_entry_llm_settings(runtime: Any, bundle: WorkspaceBundle) -> dict[str, Any]:
-    app_llm = dict((runtime.app_config or {}).get("llm", {}) or {})
-    if not show_model_settings(runtime.app_config):
-        return app_llm
-    return merge_llm_settings(app_llm, bundle.config.llm)
+    """Provider settings of the AI service in use (see ``services.ai``); refused when AI is off.
+
+    The project file's own AI settings count only with the app's built-in default, in
+    developer mode, as in the classic window.
+    """
+    resolved = resolve_ai(runtime)
+    if resolved.settings is None:
+        raise ServiceError(NOT_CONFIGURED_TEXT, code="ai_not_configured")
+    if resolved.source == "app" and show_model_settings(runtime.app_config):
+        return merge_llm_settings(resolved.settings, bundle.config.llm)
+    return dict(resolved.settings)
+
+
+def optional_data_entry_llm_settings(runtime: Any, bundle: WorkspaceBundle) -> dict[str, Any] | None:
+    """As ``effective_data_entry_llm_settings``, but None when AI is off, for steps that can go without."""
+    try:
+        return effective_data_entry_llm_settings(runtime, bundle)
+    except ServiceError:
+        return None
 
 
 def apply_ai_fill_overrides(

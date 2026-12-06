@@ -3,15 +3,8 @@
 // browser (scripts/serve_webui.py) the same calls are answered with sample data.
 import { inDesktop, call } from "./bridge.js";
 import { mockApi } from "./api-mock.js";
-import * as D from "./mock-data.js";
 
 export const desktop = inDesktop();
-
-const notYet = async () => {
-  const err = new Error("Bu bölüm yeni arayüze henüz taşınmadı. Klasik arayüzden kullanabilirsiniz.");
-  err.code = "not_ported";
-  throw err;
-};
 
 const desktopApi = {
   session: () => call("session"),
@@ -54,6 +47,25 @@ const desktopApi = {
   openDataFolder: () => call("openDataFolder"),
   openLogFile: () => call("openLogFile"),
 
+  // Settings: the AI service (set in the REDCap module; administrators may try their own here).
+  aiStatus: () => call("aiStatus"),
+  testModel: (draft) => call("testModel", draft || null),
+  aiSaveOverride: (draft) => call("aiSaveOverride", draft),
+  aiUseOverride: (on) => call("aiUseOverride", !!on),
+  rulesState: () => call("rulesState"),
+  saveFormRule: (form, rule) => call("saveFormRule", form, rule || null),
+  saveFieldRule: (field, rule) => call("saveFieldRule", field, rule || null),
+  saveExtraField: (original, field) => call("saveExtraField", original || null, field),
+  removeExtraField: (name) => call("removeExtraField", name),
+
+  // Document import: patients' documents are scanned by the AI service, then reviewed.
+  documentsState: () => call("documentsState"),
+  chooseDocuments: () => call("chooseDocuments"),
+  scanDocuments: (queue, scope, onProgress) => call("scanDocuments", queue, scope, onProgress),
+  aiFillState: (id, key) => call("aiFillState", id, key),
+  aiFill: ({ record, key, paths, fields, formRule, fieldRules }, onProgress) =>
+    call("aiFill", record, key, paths, fields, formRule ?? null, fieldRules || {}, ...(onProgress ? [onProgress] : [])),
+
   // Excel import, then review and sending of the imported patients.
   chooseExcel: () => call("chooseExcel"),
   excelOpen: (path, sheet) => call("excelOpen", path, sheet || null),
@@ -69,12 +81,6 @@ const desktopApi = {
   reviewExport: () => call("reviewExport"),
 
   openClassic: () => call("openClassic"),
-
-  // Not moved to the new interface yet; their screens point to the classic window.
-  aiFill: notYet, scan: notYet, testModel: notYet,
 };
 
 export const api = desktop ? desktopApi : mockApi;
-
-// Sample content still used by screens that are not connected yet.
-export { D as data };

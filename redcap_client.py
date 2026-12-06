@@ -3,7 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib import error, parse, request
 
@@ -39,6 +39,7 @@ class RedcapUserContext:
     api_import: bool | None = None
     api_export: bool | None = None
     app_admin: bool | None = None
+    ai: dict[str, Any] | None = field(default=None, repr=False)  # the module's AI service, key included
 
 
 @dataclass
@@ -771,4 +772,5 @@ def build_user_context(row: dict[str, Any]) -> RedcapUserContext:
         api_import=coerce_optional_bool(row.get("api_import")),
         api_export=coerce_optional_bool(row.get("api_export")),
         app_admin=coerce_optional_bool(row.get("app_admin")),
+        ai=dict(row["ai"]) if isinstance(row.get("ai"), dict) else None,
     )

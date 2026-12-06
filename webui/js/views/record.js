@@ -1,8 +1,8 @@
 import { html, useState, useEffect } from "../lib.js";
 import { icon, StatusIcon } from "../icons.js";
-import { api, desktop, data as D } from "../api.js";
+import { api } from "../api.js";
 import { S, set, useStore, go, toast, bump, openModal, closeModal } from "../store.js";
-import { useLoad, hasVal, sameVal, displayValue, confirmBox, Combo, DropZone, FileList, editRules, ruleSummary, errorText, dagNameOf, Modal, tcValid } from "../ui.js";
+import { useLoad, hasVal, sameVal, displayValue, confirmBox, Combo, FileList, editRules, ruleSummary, errorText, dagNameOf, Modal, tcValid } from "../ui.js";
 import { stateBadge, openRecord, refreshSession, sendReport } from "./records.js";
 
 const clone = (x) => JSON.parse(JSON.stringify(x));
@@ -468,15 +468,7 @@ function FormSheet({ tree }) {
   const ev = f.ev;
   const reqDone = ev.required - ev.missing;
   const instanceText = f.repeating && f.instance ? ` ${f.instance}` : "";
-  const openAI = async () => {
-    if (!desktop) return set({ drawer: true });
-    const answer = await confirmBox({
-      title: "Yapay zekâ ile doldur",
-      body: "Belgelerden doldurma henüz yeni arayüze taşınmadı. Bu formu klasik arayüzde açıp oradan kullanabilirsiniz.",
-      ok: "Klasik arayüzü aç",
-    });
-    if (answer === "ok") api.openClassic().catch((err) => toast(errorText(err), "danger"));
-  };
+  const openAI = () => set({ drawer: true });
   const acceptAll = () => {
     for (const [name, sg] of Object.entries(sugg)) setValue(name, sg.value);
     set({ sugg: { ...S.sugg, [f.key]: {} } });
@@ -568,7 +560,7 @@ function Suggestion({ field, sugg, formKey }) {
     <div class="sugg-top">${icon("sparkle")} <span>Öneri:</span> <strong>${displayValue(field, sugg.value)}</strong>
       <span class="small">· güven %${Math.round(sugg.conf * 100)}</span>
       ${sugg.review && html`<span class="badge b-warn">Kontrol edin</span>`}</div>
-    <div><q>${sugg.evidence}</q> <span class="src">— ${sugg.source}</span></div>
+    ${(sugg.evidence || sugg.source) && html`<div>${sugg.evidence && html`<q>${sugg.evidence}</q> `}${sugg.source && html`<span class="src">— ${sugg.source}</span>`}</div>`}
     ${sugg.candidates && html`<div class="cands">
       <span class="small">Belgelerde birden fazla aday var, doğru olanı seçin:</span>
       ${sugg.candidates.map((c) => html`<button type="button" class=${"opt" + (c.value === sugg.value ? " on" : "")} onClick=${() => choose(c.value)}>
@@ -667,43 +659,102 @@ function Editor({ id, field, value, calc, onChange }) {
 }
 
 // ---------- AI fill drawer ----------
+// Suggestions only: nothing is written to the form until the user accepts it.
+// Instructions edited here apply to this scan only (Settings changes the saved ones).
+let fillJob = null;
+
 function AIDrawer() {
   const s = useStore();
   const f = s.form;
-  const fillable = f.sections.flatMap((sec) => sec.fields).filter((fl) => !["calc", "readonly", "descriptive", "dynamic"].includes(fl.type) && f.ev.visible[fl.name] !== false);
+  const [info, setInfo] = useState(null);
+  const allowed = info?.fields ? new Set(info.fields) : null; // the record ID and read-only fields are never offered
+  const fillable = f.sections.flatMap((sec) => sec.fields)
+    .filter((fl) => !["calc", "readonly", "descriptive"].includes(fl.type) && !fl.readOnly && f.ev.visible[fl.name] !== false && (!allowed || allowed.has(fl.name)));
   const isEmpty = (fl) => !hasVal(f.values[fl.name]);
-  const [files, setFiles] = useState(D.SAMPLE_AI_DOCS);
+  const [files, setFiles] = useState([]);
   const [sel, setSel] = useState(() => new Set(fillable.filter(isEmpty).map((fl) => fl.name)));
+  useEffect(() => { if (allowed) setSel(new Set([...sel].filter((name) => allowed.has(name)))); }, [info]);
   const [run, setRun] = useState(null);
-  const [formRule, setFormRule] = useState(D.RULES.forms[f.form] || null);
+  const [formRule, setFormRule] = useState(undefined); // undefined: the saved instruction is used
+  const [fieldRules, setFieldRules] = useState({});
   const [ruleField, setRuleField] = useState("");
+
+  useEffect(() => {
+    api.aiFillState(f.record, f.key, f.form).then(setInfo, (err) => setInfo({ failed: errorText(err) }));
+    return () => fillJob && fillJob.cancel(); // closing the drawer stops a scan
+  }, [f.key]);
 
   const toggle = (name) => {
     const next = new Set(sel);
     next.has(name) ? next.delete(name) : next.add(name);
     setSel(next);
   };
-  const start = async () => {
-    setRun({ step: 0, total: 4, label: "Başlatılıyor" });
-    const found = await api.aiFill({ form: f.form, files, fields: [...sel] }, (step, total, label) => setRun({ step, total, label }));
-    setRun(null);
-    const map = {};
-    for (const sg of found) map[sg.field] = sg;
-    set({ sugg: { ...S.sugg, [f.key]: map }, drawer: false });
-    if (found.length) toast(`${found.length} alan için öneri hazır. Formda sarı ile işaretlendi.`, "ok");
-    else toast("Belgelerde bu alanlar için yeni bilgi bulunamadı.", "warn");
+  const choose = async () => {
+    try {
+      const picked = await api.chooseDocuments();
+      const known = new Set(files.map((x) => x.path));
+      setFiles([...files, ...picked.filter((x) => !known.has(x.path))]);
+    } catch (err) {
+      toast(errorText(err), "danger");
+    }
+  };
+  const shownFormRule = formRule === undefined ? info?.formRule : formRule;
+  const shownFieldRule = (name) => (name in fieldRules ? fieldRules[name] : info?.fieldRules?.[name]) || null;
+  const editField = async () => {
+    const fl = fillable.find((x) => x.name === ruleField);
+    const p = await editRules(fl.label + " alanı", shownFieldRule(ruleField) || {});
+    if (p) setFieldRules({ ...fieldRules, [ruleField]: p });
   };
 
+  const start = async () => {
+    const key = f.key;
+    setRun({ index: 0, total: files.length, name: "" });
+    fillJob = api.aiFill(
+      { record: f.record, key, form: f.form, paths: files.map((x) => x.path), fields: [...sel], formRule: formRule === undefined ? null : formRule, fieldRules },
+      (index, total, name) => setRun({ index, total, name }),
+    );
+    let out;
+    try {
+      out = await fillJob;
+    } catch (err) {
+      fillJob = null;
+      setRun(null);
+      return toast(errorText(err), "danger");
+    }
+    fillJob = null;
+    setRun(null);
+    const current = S.form && S.form.key === key ? S.form.values : {};
+    const found = out.suggestions.filter((sg) => !sameVal(current[sg.field], sg.value));
+    const map = { ...(S.sugg[key] || {}) }; // earlier suggestions not yet answered stay
+    for (const sg of found) map[sg.field] = sg;
+    set({ sugg: { ...S.sugg, [key]: map }, ...(found.length ? { drawer: false } : {}) });
+    const notes = [];
+    if (out.skipped.length) notes.push(`${out.skipped.length} belge okunamadı (${out.skipped[0]})`);
+    if (out.error) notes.push(`tarama durdu: ${out.error}`);
+    else if (out.stopped === "cancelled") notes.push(`tarama durduruldu (${out.read} / ${out.total} belge)`);
+    const tail = notes.length ? " " + notes.join("; ") + "." : "";
+    if (found.length) toast(`${found.length} alan için öneri hazır. Formda sarı ile işaretlendi.${tail}`, notes.length ? "warn" : "ok");
+    else if (out.error && !out.read) toast(out.error, "danger");
+    else toast((out.read ? "Belgelerde bu alanlar için yeni bilgi bulunamadı." : "Belgelerin hiçbiri okunamadı.") + tail, "warn");
+  };
+
+  const ext = (info?.extensions || []).map((e) => e.replace(".", "").toUpperCase()).join(", ");
+  const ready = info && !info.failed && info.aiReady;
   return html`<aside class="drawer" aria-label="Yapay zekâ ile doldur">
     <header class="drawer-head">
       <div><h2>Yapay zekâ ile doldur</h2><p class="sub">${f.label} formu · Kayıt ${f.record}</p></div>
       <button class="icon-btn" aria-label="Kapat" onClick=${() => set({ drawer: false })}>${icon("x")}</button>
     </header>
     <div class="drawer-body">
+      ${info?.failed && html`<div class="notice danger">${icon("alert")}<div class="txt"><span>${info.failed}</span></div></div>`}
+      ${info && !info.failed && !info.aiReady && html`<div class="notice warn">${icon("alert")}<div class="txt"><strong>Yapay zekâ kullanılamıyor</strong><span> ${info.aiMessage}</span></div>
+        <button class="btn sm" onClick=${() => { set({ drawer: false }); go("preferences"); }}>Ayarlar</button></div>`}
       <section class="step">
         <h3><span class="n">1</span> Belgeleri ekleyin</h3>
-        <${DropZone} onFiles=${(list) => setFiles([...files, ...list.map((x) => ({ name: x.name }))])} hint="PDF, Word, TXT, RTF veya fotoğraf" />
-        <${FileList} files=${files} onRemove=${(i) => setFiles(files.filter((_, j) => j !== i))} />
+        <div class="drop">${icon("upload")}<strong>Bu hastanın belgelerini seçin</strong>
+          <button type="button" class="btn sm" disabled=${!!run} onClick=${choose}>Bilgisayardan seçin</button>
+          ${ext && html`<small class="muted">${ext}. Görüntüler OCR ile okunur.</small>`}</div>
+        <${FileList} files=${files} onRemove=${run ? null : (i) => setFiles(files.filter((_, j) => j !== i))} />
       </section>
       <section class="step">
         <h3><span class="n">2</span> Hangi alanlar doldurulsun?</h3>
@@ -724,28 +775,31 @@ function AIDrawer() {
           <summary>Gelişmiş: yapay zekâ talimatları</summary>
           <div class="fld">
             <span class="lab">Bu form için</span>
-            <span class="help">${ruleSummary(formRule) || "Proje varsayılanı kullanılıyor."}</span>
-            <button class="btn sm" style="justify-self:start" onClick=${async () => { const p = await editRules(f.label + " formu", formRule || {}); if (p) setFormRule(p); }}>${icon("rules")} Form talimatlarını düzenle</button>
+            <span class="help">${ruleSummary(shownFormRule) || "Proje varsayılanı kullanılıyor."}</span>
+            <button class="btn sm" style="justify-self:start" disabled=${!info || !!info.failed}
+              onClick=${async () => { const p = await editRules(f.label + " formu", shownFormRule || {}); if (p) setFormRule(p); }}>${icon("rules")} Form talimatlarını düzenle</button>
           </div>
           <div class="fld">
             <label for="rule-field">Tek bir alan için</label>
             <select id="rule-field" class="input" value=${ruleField} onChange=${(e) => setRuleField(e.target.value)}>
-              <option value="">Alan seçin…</option>${fillable.map((fl) => html`<option value=${fl.name}>${fl.label}</option>`)}
+              <option value="">Alan seçin…</option>${fillable.map((fl) => html`<option value=${fl.name}>${fl.label}${shownFieldRule(fl.name) ? " · talimat var" : ""}</option>`)}
             </select>
-            <button class="btn sm" style="justify-self:start" disabled=${!ruleField}
-              onClick=${async () => { const fl = fillable.find((x) => x.name === ruleField); const p = await editRules(fl.label + " alanı", D.RULES.fields[ruleField] || {}); if (p) toast("Alan talimatı bu tarama için uygulanacak.", "ok"); }}>${icon("rules")} Alan talimatını düzenle</button>
+            ${ruleField && html`<span class="help">${ruleSummary(shownFieldRule(ruleField)) || "Proje varsayılanı kullanılıyor."}</span>`}
+            <button class="btn sm" style="justify-self:start" disabled=${!ruleField || !info || !!info.failed} onClick=${editField}>${icon("rules")} Alan talimatını düzenle</button>
           </div>
-          <p class="help">Bu talimatlar yalnızca bu tarama için geçerlidir; proje ayarlarını değiştirmez.</p>
+          <p class="help">Burada yaptığınız değişiklikler yalnızca bu tarama için geçerlidir. Kalıcı talimatlar: Ayarlar › Alanlar ve talimatlar.</p>
         </details>
       </section>
     </div>
     <footer class="drawer-foot">
       ${run ? html`<div style="display:grid;gap:8px">
-          <div style="display:flex;align-items:center;gap:10px"><span class="spin"></span><strong>${run.label}…</strong></div>
-          <div class="bar-progress"><i style=${`width:${Math.round(((run.step + 1) / run.total) * 100)}%`}></i></div>
-          <button class="btn" onClick=${() => setRun(null)}>Durdur</button>
+          <div style="display:flex;align-items:center;gap:10px"><span class="spin"></span>
+            <strong>${run.index < run.total ? `Belge ${run.index + 1} / ${run.total} okunuyor` : "Öneriler hazırlanıyor"}…</strong></div>
+          ${run.name && html`<span class="small muted">${run.name}</span>`}
+          <div class="bar-progress"><i style=${`width:${Math.round((Math.min(run.index, run.total) / Math.max(run.total, 1)) * 100)}%`}></i></div>
+          <button class="btn" onClick=${() => fillJob && fillJob.cancel()}>Durdur</button>
         </div>`
-        : html`<button class="btn primary block" disabled=${!files.length || !sel.size} onClick=${start}>${icon("sparkle")} ${sel.size} alanı belgelerde ara</button>
+        : html`<button class="btn primary block" disabled=${!ready || !files.length || !sel.size} onClick=${start}>${icon("sparkle")} ${sel.size} alanı belgelerde ara</button>
           <p class="help">${!files.length ? "Önce en az bir belge ekleyin." : "Bulunan değerler forma doğrudan yazılmaz; her birini siz onaylarsınız."}</p>`}
     </footer>
   </aside>`;

@@ -93,19 +93,30 @@ class OllamaProvider(LLMProvider):
             "stream": stream,
             "options": build_ollama_options(settings),
         }
+        extra_body = settings.get("extra_body", {})
+        if isinstance(extra_body, dict):
+            extra = dict(extra_body)
+            extra_options = extra.pop("options", None)
+            if isinstance(extra_options, dict):
+                payload["options"].update(extra_options)
+            payload.update(extra)
+        headers = {
+            **coerce_string_dict(settings.get("headers", {})),
+            **build_optional_auth_headers(settings),
+        }
         timeout_seconds = int(settings.get("timeout_seconds", 600))
         if stream:
             response = post_json_stream(
                 f"{base_url}/api/chat",
                 payload=dict(payload),
-                headers=coerce_string_dict(settings.get("headers", {})),
+                headers=headers,
                 timeout_seconds=timeout_seconds,
             )
         else:
             response = post_json(
                 f"{base_url}/api/chat",
                 payload=dict(payload),
-                headers=coerce_string_dict(settings.get("headers", {})),
+                headers=headers,
                 timeout_seconds=timeout_seconds,
             )
         message = response.get("message") or {}
@@ -275,10 +286,22 @@ def resolve_api_key(settings: dict[str, Any]) -> str:
 
 def build_auth_headers(settings: dict[str, Any]) -> dict[str, str]:
     provider_name = str(settings.get("provider", "")).strip().lower()
-    if provider_name in GATEWAY_PROVIDER_NAMES or str(settings.get("auth", "")).strip().lower() == "none":
+    if provider_name in GATEWAY_PROVIDER_NAMES:
         gateway_token = resolve_gateway_client_token(settings)
         if gateway_token:
             return {"Authorization": f"Bearer {gateway_token}"}
+        return {}
+    if str(settings.get("auth", "")).strip().lower() == "none":
+        # A server without keys gets no header at all, not a key kept for another server.
+        return {}
+    return {"Authorization": f"Bearer {resolve_api_key(settings)}"}
+
+
+def build_optional_auth_headers(settings: dict[str, Any]) -> dict[str, str]:
+    """A bearer header for an Ollama server behind an authenticating proxy, when a key is set."""
+    if str(settings.get("auth", "")).strip().lower() == "none":
+        return {}
+    if not any(settings.get(name) for name in ("api_key", "api_key_env", "api_key_secret_name")):
         return {}
     return {"Authorization": f"Bearer {resolve_api_key(settings)}"}
 

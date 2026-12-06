@@ -68,6 +68,24 @@ class IdentityRegistryClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "duplicate_identity")
         self.assertEqual(caught.exception.extra["record"], "12")
 
+    def test_refusal_wrapped_by_redcap_keeps_its_code_and_record(self) -> None:
+        # What REDCap 17 sends for a module answer with status 409, as seen on the test server.
+        inner = {"ok": False, "error": "This person already has record 12.", "code": "duplicate_identity", "record": "12"}
+        body = json.dumps({"error": json.dumps(inner)})
+        client = self.client()
+        with patch.object(client, "_post_form_once", side_effect=http_error(409, body)):
+            with self.assertRaises(IdentityRegistryError) as caught:
+                client.link("ab" * 16, "5", "c2VhbGVk")
+
+        self.assertEqual((caught.exception.code, caught.exception.extra["record"]), ("duplicate_identity", "12"))
+        self.assertEqual(str(caught.exception), "This person already has record 12.")
+
+        plain = json.dumps({"error": "The requested action is not specified in the 'api-actions' array in 'config.json'!"})
+        with patch.object(client, "_post_form_once", side_effect=http_error(400, plain)):
+            with self.assertRaises(IdentityRegistryError) as caught:
+                client.register_device(None, "laptop")
+        self.assertIn("api-actions", str(caught.exception))
+
     def test_unreachable_server_is_offline(self) -> None:
         client = self.client()
         with patch.object(client, "_post_form_once", side_effect=error.URLError("no route")):

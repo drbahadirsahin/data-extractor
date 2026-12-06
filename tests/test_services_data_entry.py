@@ -2,6 +2,7 @@ import csv
 import json
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -10,7 +11,7 @@ from data_entry_store import DataEntryStore, RedcapDataValue
 from data_entry_sync_client import RecordDataResponse
 from services.data_entry import data_entry_store_path
 from services.data_entry_service import DataEntryService, evaluate_fields
-from redcap_client import RedcapAPIError
+from redcap_client import RedcapAPIError, user_context_from_external_module_payload
 from services.data_entry import project_record_id_field
 from services.errors import ServiceError
 from services.redcap_errors import explain_import_error
@@ -867,6 +868,42 @@ class ProjectServiceTests(unittest.TestCase):
             self.assertEqual(runtime.settings_store.saved, 1)
             with self.assertRaises(ServiceError):
                 service.select_project("999")
+
+    def test_administrator_tools_follow_the_servers_list(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runtime = build_runtime(Path(temp_dir), Path(temp_dir) / "x.json")
+            runtime.app_config = {"redcap_user_context": {"enabled": True}}
+            answer = {"username": "admin", "api_import": True, "api_export": True, "app_admin": True}
+
+            class ContextClient:
+                def __init__(self, **kwargs):
+                    pass
+
+                def get_external_module_user_context(self, **kwargs):
+                    if answer is None:
+                        raise RuntimeError("offline")
+                    return user_context_from_external_module_payload(dict(answer))
+
+            service = ProjectService(runtime, client_factory=ContextClient)
+            shown = lambda: (service.session_info()["isAdmin"], service.session_info()["canBulkLink"])  # noqa: E731
+            self.assertEqual(shown(), (False, False))  # nothing known yet: nothing shown
+
+            self.assertTrue(service.refresh_user_context())
+            self.assertEqual(shown(), (True, True))
+            saved = RedcapProjectToken.from_dict(asdict(runtime.settings.redcap.saved_project_tokens[0]))
+            self.assertEqual((saved.app_admin, saved.api_import), (True, True))
+
+            answer = None  # offline: the saved answer stays
+            self.assertFalse(service.refresh_user_context())
+            self.assertEqual(shown(), (True, True))
+
+            answer = {"username": "admin", "api_import": False, "app_admin": True}
+            service.refresh_user_context()
+            self.assertEqual(shown(), (True, False))  # no API import here: no bulk upload
+
+            answer = {"username": "admin", "api_import": True, "app_admin": False}
+            service.refresh_user_context()
+            self.assertEqual(shown(), (False, False))  # taken off the list on the server
 
 
 if __name__ == "__main__":

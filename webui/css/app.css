@@ -439,6 +439,13 @@ button.chip[aria-pressed=true] { background: var(--brand-tint); border-color: va
 .subnav button:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); }
 .subnav button[aria-current=true] { background: var(--paper); color: var(--brand-strong); box-shadow: inset 0 0 0 1px var(--rule); }
 .stack { display: grid; gap: 20px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.tile { display: grid; gap: 4px; padding: 14px 16px; border-radius: 12px; background: var(--paper); border: 1px solid var(--rule); }
+.tile strong { font-size: 28px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.tile span { color: var(--ink-2); font-size: 14px; }
+.tile.ok strong { color: var(--ok); }
+.tile.warn { background: var(--warn-tint); border-color: transparent; }
+.tile.warn strong { color: var(--warn); }
 .proj-row { display: flex; align-items: center; gap: 14px; padding: 14px 20px; border-bottom: 1px solid var(--rule); flex-wrap: wrap; }
 .proj-row:last-child { border-bottom: 0; }
 .proj-row > div:nth-child(2) { flex: 1 1 220px; }

@@ -89,6 +89,15 @@ class FakeApi:
             progress(step, steps)
         return "done"
 
+    @expose(kind="job")
+    def wait_for_stop(self, progress=None, cancelled=None):
+        deadline = time.monotonic() + 5
+        while not cancelled():
+            if time.monotonic() > deadline:
+                return "never stopped"
+            time.sleep(0.01)
+        return "stopped"
+
 
 class BridgeTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -142,6 +151,12 @@ class BridgeTests(unittest.TestCase):
         progress = [payload for name, payload in self.events if name == "progress"]
         self.assertEqual([item["values"] for item in progress], [[0, 3], [1, 3], [2, 3]])
         self.assertTrue(all(item["id"] == "r6" for item in progress))
+
+    def test_a_job_sees_the_page_cancel_it(self) -> None:
+        self.bridge.call("r7", "wait_for_stop", "[]")
+        time.sleep(0.05)
+        self.bridge.cancel("r7")
+        self.assertEqual(self.wait_for("r7")["result"], "stopped")
 
 
 class ContractTests(unittest.TestCase):

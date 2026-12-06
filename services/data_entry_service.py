@@ -65,6 +65,7 @@ from services.identity import (
     result_error_message,
 )
 from services.identity import service_error as identity_service_error
+from services.identity_bulk import BulkIdentityLink, describe_sheet, page_report, read_sheet, report_csv, sheet_rows
 from services.projects import NO_DAG_ID, ProjectService, dag_option_id, dag_option_identifiers, dag_option_name, dag_options
 from services.redcap_branching import evaluate_branching_logic
 from services.redcap_errors import explain_import_error
@@ -236,6 +237,7 @@ class DataEntryService:
         self._extra_contexts: dict[str, dict[str, list[tuple[str, str, str]]]] = {}
         self._models: dict[str, FormRenderModel] = {}
         self._record_dags: dict[str, str | None] = {}
+        self._bulk_report: dict[str, Any] | None = None
 
     # ---------- project metadata ----------
     def invalidate(self) -> None:
@@ -1110,6 +1112,44 @@ class DataEntryService:
                 ) from exc
             raise identity_service_error(exc) from exc
         return {"outcome": str(result.get("outcome") or "attached"), "record": record_id}
+
+    # ---------- bulk identity, for app administrators ----------
+    def bulk_identity_access(self) -> dict[str, Any]:
+        project = self.projects.require_current()
+        try:
+            BulkIdentityLink(self.identity, project).access()
+        except ServiceError as exc:
+            return {"allowed": False, "message": str(exc), "code": exc.code}
+        return {"allowed": True}
+
+    def identity_sheet(self, path: str, sheet: str | None = None) -> dict[str, Any]:
+        """Columns of a spreadsheet and how many valid numbers each holds; no cell values."""
+        return describe_sheet(read_sheet(path, sheet))
+
+    def bulk_link_identity(
+        self,
+        path: str,
+        sheet: str | None,
+        record_column: str,
+        tc_column: str,
+        *,
+        skip_linked: bool = True,
+        progress: Callable[..., None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Bind the spreadsheet's records to their patients. The page gets the problem rows."""
+        project = self.projects.require_current()
+        rows = sheet_rows(read_sheet(path, sheet), record_column, tc_column)
+        report = BulkIdentityLink(self.identity, project).run(
+            rows, skip_linked=skip_linked, progress=progress, cancelled=cancelled
+        )
+        self._bulk_report = report
+        return page_report(report)
+
+    def bulk_identity_report_csv(self) -> str:
+        if not self._bulk_report:
+            raise ServiceError("Kaydedilecek bir yükleme raporu yok.", code="no_report")
+        return report_csv(self._bulk_report)
 
     def _provisional_row(self, project: Any, record_id: str) -> dict[str, Any] | None:
         return next(

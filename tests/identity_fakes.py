@@ -55,6 +55,8 @@ class FakeIdentityServer:
         self.devices: set[str] = set()
         self.revoked: set[str] = set()
         self.offline = False
+        self.admin = False  # the user is a REDCap administrator: may link in bulk
+        self.offline_after: int | None = None  # go offline after this many bulk requests
         self.calls: list[str] = []
         self.next_record = 9000
         self.rotate(MASTER_KEY)
@@ -120,6 +122,7 @@ class FakeIdentityClient:
             "key_id": server.key_id,
             "hash_profile": FAST_PROFILE,
             "box_public_key": base64.b64encode(server.public).decode("ascii"),
+            "can_bulk_link": server.admin,
         }
 
     def identity_index(self, device_id: str) -> dict[str, Any]:
@@ -161,6 +164,45 @@ class FakeIdentityClient:
                 server.links[record] = x
                 server.groups[record] = group
                 results.append({"ref": ref, "outcome": "created", "record": record, "dag_group_id": group})
+        return results
+
+    def bulk_link(self, device_id: str, items: list[dict[str, str]]) -> list[dict[str, Any]]:
+        """bulkAttachSealed() of the module: never replaces, not limited by groups."""
+        server = self.server
+        if server.offline_after is not None:
+            if server.offline_after <= 0:
+                server.offline = True
+            server.offline_after -= 1
+        self._enter("bulk-link-identity", device_id)
+        if not server.admin:
+            raise IdentityRegistryError("admins only", code="admin_only", status=403)
+        if len(items) > 200:
+            raise IdentityRegistryError("too many", code="batch_too_large")
+        results = []
+        for item in items:
+            ref, record = str(item["ref"]), str(item.get("record") or "").strip()
+            if not record:
+                results.append({"ref": ref, "outcome": "error", "error": "record_required", "message": "x"})
+                continue
+            if record not in server.links and record not in server.unlinked:
+                results.append({"ref": ref, "outcome": "error", "error": "record_not_found", "message": "x"})
+                continue
+            try:
+                x = self._open(item["sealed"])
+            except Exception:  # noqa: BLE001
+                results.append({"ref": ref, "outcome": "error", "error": "invalid_identity", "message": "x"})
+                continue
+            other = next((rec for rec, value in server.links.items() if value == x), None)
+            if other is not None and other != record:
+                results.append({"ref": ref, "outcome": "error", "error": "duplicate_identity", "message": "x", "record": other, "accessible": True})
+            elif other == record:
+                results.append({"ref": ref, "outcome": "unchanged", "record": record})
+            elif record in server.links:
+                results.append({"ref": ref, "outcome": "error", "error": "record_has_other_identity", "message": "x", "record": record})
+            else:
+                server.links[record] = x
+                server.groups[record] = server.unlinked.pop(record, None)
+                results.append({"ref": ref, "outcome": "attached", "record": record})
         return results
 
     def link(self, device_id: str, record: str, sealed: str, *, replace: bool = False) -> dict[str, Any]:

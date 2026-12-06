@@ -82,6 +82,22 @@ class IdentityRegistryClient:
             {"device_id": device_id, "record": record, "sealed": sealed, "replace": "1" if replace else "0"},
         )
 
+    def bulk_link(self, device_id: str, items: Iterable[dict[str, str]]) -> list[dict[str, Any]]:
+        """Administrators: bind sealed identities to existing records, ``[{ref, record, sealed}]``."""
+        payload = self._call(
+            "bulk-link-identity",
+            {
+                "device_id": device_id,
+                "items": json.dumps(
+                    [{"ref": str(item["ref"]), "record": str(item["record"]), "sealed": str(item["sealed"])} for item in items]
+                ),
+            },
+        )
+        results = payload.get("results")
+        if not isinstance(results, list):
+            raise IdentityRegistryError("The identity server sent an unexpected answer.", code="bad_response")
+        return [item for item in results if isinstance(item, dict)]
+
     # ---- transport
 
     def _call(self, action: str, fields: dict[str, Any]) -> dict[str, Any]:
@@ -148,7 +164,18 @@ def _module_answer(body: str) -> dict[str, Any] | None:
         payload = json.loads(body)
     except ValueError:
         return None
-    return payload if isinstance(payload, dict) and ("code" in payload or "error" in payload) else None
+    if not isinstance(payload, dict):
+        return None
+    # REDCap sends a module's answer with any status but 200 inside its own {"error": "<answer>"}.
+    inner = payload.get("error")
+    if isinstance(inner, str) and inner.lstrip().startswith("{"):
+        try:
+            unwrapped = json.loads(inner)
+        except ValueError:
+            unwrapped = None
+        if isinstance(unwrapped, dict):
+            payload = unwrapped
+    return payload if "code" in payload or "error" in payload else None
 
 
 def _http_error(status: int, body: str) -> IdentityRegistryError:

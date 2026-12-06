@@ -64,15 +64,20 @@ function onEvent(name, json) {
   for (const fn of listeners.get(name) || []) fn(data);
 }
 
-export async function call(method, ...args) {
+// The promise has a cancel(): a job sees it through its `cancelled()` argument.
+export function call(method, ...args) {
   const onProgress = typeof args[args.length - 1] === "function" ? args.pop() : null;
-  const bridge = await connect();
   const id = `r${++seq}`;
-  return new Promise((resolve, reject) => {
-    waiting.set(id, { resolve, reject, onProgress });
-    // JSON drops `undefined`; send null so positions stay right.
-    bridge.call(id, method, JSON.stringify(args.map((a) => (a === undefined ? null : a))));
-  });
+  const promise = connect().then(
+    (bridge) =>
+      new Promise((resolve, reject) => {
+        waiting.set(id, { resolve, reject, onProgress });
+        // JSON drops `undefined`; send null so positions stay right.
+        bridge.call(id, method, JSON.stringify(args.map((a) => (a === undefined ? null : a))));
+      }),
+  );
+  promise.cancel = () => cancel(id);
+  return promise;
 }
 
 export async function cancel(id) {

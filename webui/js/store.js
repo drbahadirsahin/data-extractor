@@ -17,6 +17,7 @@ export const S = {
   toasts: [],
   modal: null,
   syncing: null, // { done, total }
+  bulk: null, // the bulk T.C. screen, kept while a long run goes on
   version: 0, // bump to make lists reload
 };
 
@@ -52,7 +53,7 @@ export function closeModal(result) {
   if (modal) modal.resolve(result);
 }
 
-export const ROUTES = ["records", "record", "documents", "excel", "preferences", "welcome"];
+export const ROUTES = ["records", "record", "documents", "excel", "preferences", "welcome", "tc-bulk"];
 
 export function go(route) {
   if (location.hash !== "#" + route) location.hash = route;

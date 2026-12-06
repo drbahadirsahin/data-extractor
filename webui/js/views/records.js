@@ -272,6 +272,12 @@ export function RecordsView() {
       <button class="btn sm" onClick=${() => setFilter("provisional")}>Göster</button>
     </div>`}
 
+    ${filter === "unlinked" && ses.canBulkLink && html`<div class="notice info">${icon("upload")}
+      <div class="txt"><strong>Bu kayıtların T.C.'lerini bir Excel listesiyle toplu bağlayabilirsiniz.</strong>
+        <span> Kayıt numarası ve T.C. sütunu olan bir dosya yeterli; numaralar bu bilgisayarda şifrelenir.</span></div>
+      <button class="btn sm" onClick=${() => go("tc-bulk")}>Toplu T.C. yükle</button>
+    </div>`}
+
     <div class="toolbar">
       <label class="search">${icon("search")}
         <input class="input" type="search" placeholder="Kayıt no, hasta bilgisi veya T.C. kimlik no ile ara" aria-label="Kayıtlarda ara" value=${q} onInput=${(e) => setQ(e.target.value)} />

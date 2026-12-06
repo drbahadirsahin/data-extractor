@@ -8,6 +8,7 @@ import { RecordsView, runSync, sendAll } from "./views/records.js";
 import { RecordView, leaveFormGuard, formIsDirty } from "./views/record.js";
 import { DocumentsView, ExcelView } from "./views/importing.js";
 import { SettingsView, WelcomeView } from "./views/settings.js";
+import { IdentityBulkView } from "./views/identity-bulk.js";
 
 const NAV = [
   { route: "records", label: "Kayıtlar", icon: "records", also: ["record"] },
@@ -88,6 +89,7 @@ function ContextSwitcher() {
             <span class="box sq">${on && icon("check")}</span><span class="opt-text">${d.name}</span></button>`;
         })}
         <p class="note">${ses.canSwitchDag ? "Birden fazla grup seçebilirsiniz. Kayıt listesinde seçili grupların kayıtları görünür." : "Kayıt listesinde bu grubun kayıtları görünür."}</p>`}
+      ${ses.canBulkLink && html`<hr /><button class="opt" onClick=${() => { setOpen(false); go("tc-bulk"); }}>${icon("upload")}<span class="opt-text">Toplu T.C. yükle (yönetici)</span></button>`}
       <hr /><button class="opt" onClick=${() => { setOpen(false); go("preferences"); }}>${icon("settings")}<span class="opt-text">Projeleri yönet</span></button>
     </div>`}`;
 }
@@ -147,6 +149,11 @@ function NotConnectedView() {
 
 function App() {
   const s = useStore();
+  // An administrator screen is not reachable by address either.
+  const adminOnly = s.session && s.route === "tc-bulk" && !s.session.canBulkLink;
+  useEffect(() => {
+    if (adminOnly) go("records");
+  }, [adminOnly]);
   if (s.bootError) {
     return html`<div class="boot"><div class="notice danger">${icon("alert")}<div class="txt"><strong>Uygulama başlatılamadı.</strong><span> ${s.bootError}</span></div></div></div>`;
   }
@@ -159,6 +166,7 @@ function App() {
   else if (s.route === "documents") view = html`<${DocumentsView} />`;
   else if (s.route === "excel") view = html`<${ExcelView} />`;
   else if (s.route === "preferences") view = html`<${SettingsView} />`;
+  else if (s.route === "tc-bulk" && !adminOnly) view = html`<${IdentityBulkView} />`;
   else view = html`<${RecordsView} />`;
   const Modal = s.modal && s.modal.Component;
   return html`<div class="shell">
@@ -208,7 +216,14 @@ if (desktop) {
   set({ route: start === "record" ? "records" : start });
   render(html`<${App} />`, document.getElementById("app"));
   api.session().then(
-    (session) => set({ session }),
+    (session) => {
+      set({ session });
+      // Rights, groups and the administrator flag may have changed on the server since the
+      // last start; offline the saved answer stays.
+      if (desktop && session.connected) {
+        api.refreshContext().then((changed) => changed && api.session().then((fresh) => set({ session: fresh })), () => {});
+      }
+    },
     (err) => set({ bootError: errorText(err) })
   );
 }

@@ -15,6 +15,7 @@ const notYet = async () => {
 
 const desktopApi = {
   session: () => call("session"),
+  refreshContext: () => call("refreshContext"),
   setProject: (id) => call("setProject", id),
   setDagSelection: (ids) => call("setDagSelection", ids),
 
@@ -33,6 +34,14 @@ const desktopApi = {
   sync: (onProgress) => (onProgress ? call("sync", onProgress) : call("sync")),
   createRecord: (tc, dag) => call("createRecord", tc, dag || null),
   linkIdentity: (id, tc, replace) => call("linkIdentity", id, tc, !!replace),
+
+  // Administrators: bind records to patients from a spreadsheet.
+  bulkIdentityAccess: () => call("bulkIdentityAccess"),
+  chooseSpreadsheet: () => call("chooseSpreadsheet"),
+  identitySheet: (path, sheet) => call("identitySheet", path, sheet || null),
+  bulkLinkIdentity: (path, sheet, recordCol, tcCol, skipLinked, onProgress) =>
+    call("bulkLinkIdentity", path, sheet || null, recordCol, tcCol, !!skipLinked, onProgress),
+  saveBulkReport: () => call("saveBulkReport"),
 
   openClassic: () => call("openClassic"),
 

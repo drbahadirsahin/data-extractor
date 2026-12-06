@@ -292,16 +292,25 @@ class DataEntryStore:
 
     def set_identity_value(self, project_id: str, record: str, value: str, key_id: str) -> None:
         """Index one record right away, e.g. one just created, before the next sync."""
+        self.set_identity_values(project_id, [(record, value)], key_id)
+
+    def set_identity_values(self, project_id: str, entries: Iterable[tuple[str, str]], key_id: str) -> None:
+        """``set_identity_value`` for many records at once: ``(record, value)`` pairs."""
+        entries = [(str(record), str(value)) for record, value in entries]
+        if not entries:
+            return
+        now = utc_now()
         with self.connect() as db:
-            db.execute("DELETE FROM identity_index WHERE project_id = ? AND value = ? AND record <> ?", (str(project_id), str(value), str(record)))
-            db.execute(
-                """
-                INSERT INTO identity_index(project_id, record, value, key_id, remote_updated_at, last_synced_at)
-                VALUES (?, ?, ?, ?, NULL, ?)
-                ON CONFLICT(project_id, record) DO UPDATE SET value = excluded.value, key_id = excluded.key_id
-                """,
-                (str(project_id), str(record), str(value), str(key_id), utc_now()),
-            )
+            for record, value in entries:
+                db.execute("DELETE FROM identity_index WHERE project_id = ? AND value = ? AND record <> ?", (str(project_id), value, record))
+                db.execute(
+                    """
+                    INSERT INTO identity_index(project_id, record, value, key_id, remote_updated_at, last_synced_at)
+                    VALUES (?, ?, ?, ?, NULL, ?)
+                    ON CONFLICT(project_id, record) DO UPDATE SET value = excluded.value, key_id = excluded.key_id
+                    """,
+                    (str(project_id), record, value, str(key_id), now),
+                )
 
     def record_for_identity_value(self, project_id: str, value: str, key_id: str) -> str | None:
         with self.connect() as db:

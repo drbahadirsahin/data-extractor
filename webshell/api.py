@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import traceback
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from services.data_entry_service import DataEntryService
@@ -55,6 +56,14 @@ class WebApi:
         info["dagSelection"] = self.data.dag_selection()
         info["desktop"] = True
         return info
+
+    @expose("refreshContext", kind="job")
+    def refresh_context(self, progress: Any = None, cancelled: Any = None) -> bool:
+        """Ask the server again who this user is in the project (rights, groups, administrator).
+
+        Best effort: offline the saved answer stays.
+        """
+        return self.projects.refresh_user_context()
 
     @expose("setProject")
     def set_project(self, project_id: str) -> dict[str, Any]:
@@ -116,6 +125,59 @@ class WebApi:
         result = self.data.resolve_merge(str(record_id), [str(item) for item in keep_server or []])
         self._push("pending", self.data.pending_total()["changes"])
         return result
+
+    # ---------- bulk identity, for app administrators ----------
+    @expose("chooseSpreadsheet", kind="main")
+    def choose_spreadsheet(self) -> str | None:
+        from PySide6.QtWidgets import QApplication, QFileDialog
+
+        path, _ = QFileDialog.getOpenFileName(
+            QApplication.activeWindow(), "Kayıt ve T.C. listesi", "", "Tablolar (*.xlsx *.xlsm *.csv *.txt);;Tüm dosyalar (*)"
+        )
+        return path or None
+
+    @expose("identitySheet")
+    def identity_sheet(self, path: str, sheet: str | None = None) -> dict[str, Any]:
+        return self.data.identity_sheet(str(path), str(sheet) if sheet else None)
+
+    @expose("bulkIdentityAccess", kind="job")
+    def bulk_identity_access(self, progress: Any = None, cancelled: Any = None) -> dict[str, Any]:
+        return self.data.bulk_identity_access()
+
+    @expose("bulkLinkIdentity", kind="job")
+    def bulk_link_identity(
+        self,
+        path: str,
+        sheet: str | None,
+        record_column: str,
+        tc_column: str,
+        skip_linked: bool = True,
+        progress: Any = None,
+        cancelled: Any = None,
+    ) -> dict[str, Any]:
+        with user_error("Toplu T.C. yüklemesi yapılamadı", "bulk_link_failed"):
+            return self.data.bulk_link_identity(
+                str(path),
+                str(sheet) if sheet else None,
+                str(record_column),
+                str(tc_column),
+                skip_linked=bool(skip_linked),
+                progress=progress,
+                cancelled=cancelled,
+            )
+
+    @expose("saveBulkReport", kind="main")
+    def save_bulk_report(self) -> str | None:
+        from PySide6.QtWidgets import QApplication, QFileDialog
+
+        content = self.data.bulk_identity_report_csv()
+        path, _ = QFileDialog.getSaveFileName(
+            QApplication.activeWindow(), "Yükleme raporunu kaydet", "tc_yukleme_raporu.csv", "CSV (*.csv)"
+        )
+        if not path:
+            return None
+        Path(path).write_text(content, encoding="utf-8-sig")
+        return path
 
     # ---------- server ----------
     @expose(kind="job")

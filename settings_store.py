@@ -51,6 +51,8 @@ class RedcapProjectToken:
     data_access_group_unique_name: str | None = None
     can_switch_data_access_group: bool | None = None
     available_data_access_groups: list[dict[str, Any]] = field(default_factory=list)
+    api_import: bool | None = None
+    app_admin: bool | None = None  # named in the module's App administrators setting
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any] | None) -> "RedcapProjectToken | None":
@@ -72,6 +74,8 @@ class RedcapProjectToken:
             data_access_group_unique_name=coerce_optional_str(payload.get("data_access_group_unique_name")),
             can_switch_data_access_group=coerce_optional_bool(payload.get("can_switch_data_access_group")),
             available_data_access_groups=coerce_dag_options(payload.get("available_data_access_groups")),
+            api_import=coerce_optional_bool(payload.get("api_import")),
+            app_admin=coerce_optional_bool(payload.get("app_admin")),
         )
 
 

@@ -38,6 +38,7 @@ class RedcapUserContext:
     project_data_access_groups: list["RedcapDataAccessGroup"] | None = None
     api_import: bool | None = None
     api_export: bool | None = None
+    app_admin: bool | None = None
 
 
 @dataclass
@@ -769,4 +770,5 @@ def build_user_context(row: dict[str, Any]) -> RedcapUserContext:
         project_data_access_groups=parse_data_access_groups(row.get("project_data_access_groups")),
         api_import=coerce_optional_bool(row.get("api_import")),
         api_export=coerce_optional_bool(row.get("api_export")),
+        app_admin=coerce_optional_bool(row.get("app_admin")),
     )

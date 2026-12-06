@@ -52,6 +52,7 @@ ERROR_MESSAGES = {
     "module_missing": "TC Identity Guard eklentisi bu projede etkin değil. REDCap yöneticinize başvurun.",
     "busy": "Sunucu bu hasta için başka bir işlemi bitiriyor. Birkaç saniye sonra yeniden deneyin.",
     "batch_too_large": "Tek seferde çok fazla hasta gönderildi.",
+    "admin_only": "Toplu T.C. yüklemeyi yalnızca TC Identity Guard ayarlarında uygulama yöneticisi olarak yazılı ve bu projede API ile veri aktarma yetkisi olan kullanıcılar yapabilir.",
     "bad_response": "Kimlik sunucusu beklenmeyen bir yanıt verdi.",
 }
 
@@ -85,6 +86,7 @@ class DeviceCredentials:
     key_id: str
     profile: HashProfile
     box_public_key: bytes
+    can_bulk_link: bool = False  # an app administrator's device, with API import
 
     @classmethod
     def from_payload(cls, payload: Any) -> "DeviceCredentials":
@@ -96,7 +98,14 @@ class DeviceCredentials:
         key_id = str(payload.get("key_id") or "").strip()
         if not device_id or len(device_key) != 32 or len(box_public_key) != 32 or not key_id:
             raise ValueError("invalid device payload")
-        return cls(device_id, device_key, key_id, HashProfile.from_payload(payload.get("hash_profile")), box_public_key)
+        return cls(
+            device_id,
+            device_key,
+            key_id,
+            HashProfile.from_payload(payload.get("hash_profile")),
+            box_public_key,
+            payload.get("can_bulk_link") is True,
+        )
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -105,6 +114,7 @@ class DeviceCredentials:
             "key_id": self.key_id,
             "hash_profile": self.profile.to_payload(),
             "box_public_key": base64.b64encode(self.box_public_key).decode("ascii"),
+            "can_bulk_link": self.can_bulk_link,
         }
 
 

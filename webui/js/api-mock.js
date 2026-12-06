@@ -5,6 +5,7 @@ import * as D from "./mock-data.js";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const hasVal = (v) => (Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null && String(v).trim() !== "");
 const clone = (x) => JSON.parse(JSON.stringify(x));
+const NOT_ADMIN = new URLSearchParams(location.search).has("user");
 
 const state = {
   project: "17", dag: "marmara", dagSelection: ["marmara"], lastSync: "Bugün 09:30", nextId: 15,
@@ -84,6 +85,8 @@ export const mockApi = {
       user: p.user, dag: state.dag, dagName: dagName(state.dag), dags: p.dags, canSwitchDag: p.canSwitchDag,
       dagSelection: p.dags.length ? state.dagSelection : [],
       lastSync: state.lastSync, pending, apiUrl: D.API_URL, apiUrlLocked: true, version: "0.3.0-dev", channel: "early",
+      // ?user shows the app as someone who is not an app administrator sees it.
+      isAdmin: !NOT_ADMIN, canBulkLink: !NOT_ADMIN,
     };
   },
   async setDagSelection(ids) {
@@ -93,6 +96,7 @@ export const mockApi = {
     return mockApi.session();
   },
   async setProject(id) { await wait(300); state.project = id; return mockApi.session(); },
+  async refreshContext() { await wait(300); return false; },
 
   async records(search) {
     // A T.C. number finds its patient wherever the record is; otherwise the chosen groups.
@@ -319,6 +323,77 @@ export const mockApi = {
     if (token.trim().length < 8) throw new Error("Anahtar geçersiz görünüyor. REDCap'ten kopyaladığınız 32 karakterlik anahtarı yapıştırın.");
     return { projectId: "31", projectName: "Mesane Tümörü Kayıt Projesi", user: "dr.ornek", dagName: "Marmara Üroloji" };
   },
+
+  // Bulk T.C. linking (administrators). The prototype's file has 1 240 rows; the
+  // "Eski liste" sheet is a short one with every kind of problem.
+  async bulkIdentityAccess() { await wait(400); return { allowed: true }; },
+  async chooseSpreadsheet() { await wait(200); return "/Users/ornek/Masaüstü/hasta_tc_listesi.xlsx"; },
+  async identitySheet(path, sheet) {
+    await wait(350);
+    const short = sheet === "Eski liste";
+    const rows = short ? 14 : 1240;
+    return {
+      name: path.split("/").pop(), sheets: ["Hastalar", "Eski liste"], sheet: sheet || "Hastalar", rows,
+      columns: [
+        { name: "Sıra", filled: rows, validTc: 0 },
+        { name: "Kayıt No", filled: rows, validTc: 0 },
+        { name: "Ad Soyad", filled: rows - 3, validTc: 0 },
+        { name: "T.C. Kimlik No", filled: rows - 1, validTc: rows - 3 },
+      ],
+      recordColumn: "Kayıt No", tcColumn: "T.C. Kimlik No",
+    };
+  },
+  bulkLinkIdentity(path, sheet, recordCol, tcCol, skipLinked, onProgress) {
+    let stop = false;
+    const promise = (async () => {
+      const total = sheet === "Eski liste" ? 12 : 1200;
+      const step = Math.max(1, Math.round(total / 12));
+      let done = 0;
+      onProgress && onProgress(0, total);
+      await wait(700);
+      while (done < total && !stop) {
+        done = Math.min(total, done + step);
+        onProgress && onProgress(done, total);
+        await wait(450);
+      }
+      for (const id of ["17-2", "17-7"]) state.unlinked.delete(id);
+      const labels = {
+        attached: "Bağlandı", unchanged: "Zaten bu T.C.'ye bağlıydı", skipped_linked: "Atlandı: kayıt zaten bir T.C.'ye bağlı",
+        duplicate_identity: "Bu hasta başka bir kayıtta", record_has_other_identity: "Kayıt başka bir T.C.'ye bağlı",
+        record_not_found: "Kayıt REDCap'te yok", invalid_tc: "T.C. geçersiz", missing_record: "Kayıt numarası boş", missing_tc: "T.C. boş",
+        conflict_record: "Kayıt dosyada farklı T.C.'lerle geçiyor", conflict_tc: "T.C. dosyada başka kayıtla da geçiyor",
+        repeat: "Aynı satır dosyada tekrar ediyor", not_sent: "Gönderilmedi", error: "Sunucu hatası",
+      };
+      const rows = [
+        { row: 7, record: "17-31", outcome: "duplicate_identity", otherRecord: "17-6" },
+        { row: 12, record: "17-40", outcome: "record_has_other_identity" },
+        { row: 15, record: "17-902", outcome: "record_not_found" },
+        { row: 21, record: "17-44", outcome: "invalid_tc" },
+        { row: 22, record: "17-45", outcome: "invalid_tc" },
+        { row: 30, record: "", outcome: "missing_record" },
+        { row: 33, record: "17-52", outcome: "conflict_record" },
+        { row: 34, record: "17-52", outcome: "conflict_record" },
+        { row: 41, record: "17-60", outcome: "repeat", sameAs: 18 },
+        { row: 48, record: "17-66", outcome: "missing_tc" },
+      ];
+      const notSent = stop ? total - done : 0;
+      const counts = {};
+      for (const r of rows) counts[r.outcome] = (counts[r.outcome] || 0) + 1;
+      if (notSent) counts.not_sent = notSent;
+      counts.attached = Math.max(0, done - 30);
+      counts.unchanged = Math.min(done, 18);
+      if (skipLinked) counts.skipped_linked = 26;
+      const problems = rows.length;
+      return {
+        rows: rows.sort((a, b) => a.row - b.row), rowsShown: rows.length, rowsTotal: rows.length,
+        counts, linked: counts.attached + counts.unchanged, problems, sent: done,
+        stopped: stop ? "cancelled" : null, labels,
+      };
+    })();
+    promise.cancel = () => { stop = true; };
+    return promise;
+  },
+  async saveBulkReport() { await wait(200); return "/Users/ornek/Masaüstü/tc_yukleme_raporu.csv"; },
 
   async testModel() { await wait(900); return { ok: true, latencyMs: 820 }; },
   async checkUpdates() { await wait(900); return { latest: true }; },

@@ -25,6 +25,8 @@ def apply_user_context_to_project_token(project: RedcapProjectToken, context: An
     project.data_access_group = getattr(context, "data_access_group", None)
     project.data_access_group_unique_name = getattr(context, "data_access_group_unique_name", None)
     project.can_switch_data_access_group = getattr(context, "can_switch_data_access_group", None)
+    project.api_import = getattr(context, "api_import", None)
+    project.app_admin = getattr(context, "app_admin", None)
     project.available_data_access_groups = [
         redcap_dag_option_to_dict(option)
         for option in (getattr(context, "available_data_access_groups", None) or [])
@@ -169,6 +171,8 @@ class ProjectService:
             "dagName": None,
             "dags": [],
             "canSwitchDag": False,
+            "isAdmin": False,
+            "canBulkLink": False,
             "apiUrl": (project.api_url if project else None) or self.settings.redcap.api_url,
             "apiUrlLocked": bool(redcap_config.get("api_url")),
             "version": app_version(app_config),
@@ -189,7 +193,17 @@ class ProjectService:
                 for option in options
             ]
             info["canSwitchDag"] = self.can_switch_dag(project)
+            info["isAdmin"] = self.is_app_admin(project)
+            info["canBulkLink"] = info["isAdmin"] and project.api_import is not False
         return info
+
+    def is_app_admin(self, project: RedcapProjectToken | None = None) -> bool:
+        """Named in the module's App administrators setting, as the server last said.
+
+        Only decides what the app shows; the server checks again on every administrator call.
+        """
+        project = project or self.current()
+        return bool(project is not None and project.app_admin)
 
     def select_project(self, project_id: str) -> RedcapProjectToken:
         for project in self.settings.redcap.saved_project_tokens:

@@ -99,7 +99,7 @@ function AppBar() {
   return html`<header class="appbar">
     <div class="brand"><span class="brand-mark">${icon("logo")}</span><span class="brand-name">LLM Extractor</span>${!desktop && html`<span class="proto">Prototip</span>`}</div>
     <nav class="nav" aria-label="Ana menü">
-      ${NAV.map((n) => html`<a href=${"#" + n.route} title=${n.label} aria-label=${n.label} aria-current=${s.route === n.route || (n.also || []).includes(s.route) ? "page" : null}>${icon(n.icon)}<span>${n.label}</span></a>`)}
+      ${s.session.connected && NAV.map((n) => html`<a href=${"#" + n.route} title=${n.label} aria-label=${n.label} aria-current=${s.route === n.route || (n.also || []).includes(s.route) ? "page" : null}>${icon(n.icon)}<span>${n.label}</span></a>`)}
     </nav>
     <div class="bar-right">
       ${s.session.connected && html`<${SyncButton} /><${ContextSwitcher} />`}
@@ -119,8 +119,6 @@ function Toasts() {
 const NOT_PORTED = {
   documents: { title: "Belgelerden aktar", text: "Hasta belgelerinden toplu aktarım" },
   excel: { title: "Excel'den aktar", text: "Excel dosyasından toplu aktarım" },
-  preferences: { title: "Ayarlar", text: "Proje bağlantısı, yapay zekâ modeli ve diğer ayarlar" },
-  welcome: { title: "Başlarken", text: "İlk kurulum adımları" },
 };
 
 const openClassic = () => api.openClassic().catch((err) => toast(errorText(err), "danger"));
@@ -135,18 +133,6 @@ function NotPortedView({ route }) {
   </div></div>`;
 }
 
-function NotConnectedView() {
-  return html`<div class="page"><div class="page-in">
-    <div class="page-head"><div><h1>REDCap projesi bağlı değil</h1></div></div>
-    <div class="empty">${icon("records")}<strong>Kayıtlarla çalışmak için önce bir REDCap projesi bağlayın.</strong>
-      <span>Proje bağlama henüz yeni arayüze taşınmadı; klasik arayüzün Ayarlar bölümünden bağlayabilirsiniz. Bağladıktan sonra bu pencereyi yenileyin.</span>
-      <div style="display:flex;gap:8px;justify-content:center">
-        <button class="btn primary" onClick=${openClassic}>Klasik arayüzü aç</button>
-        <button class="btn" onClick=${async () => set({ session: await api.session() })}>Yenile</button>
-      </div></div>
-  </div></div>`;
-}
-
 function App() {
   const s = useStore();
   // An administrator screen is not reachable by address either.
@@ -154,14 +140,18 @@ function App() {
   useEffect(() => {
     if (adminOnly) go("records");
   }, [adminOnly]);
+  // Without a project only the first-run steps and Settings make sense.
+  const firstRun = s.session && !s.session.connected && s.route !== "welcome" && s.route !== "preferences";
+  useEffect(() => {
+    if (firstRun) go("welcome");
+  }, [firstRun]);
   if (s.bootError) {
     return html`<div class="boot"><div class="notice danger">${icon("alert")}<div class="txt"><strong>Uygulama başlatılamadı.</strong><span> ${s.bootError}</span></div></div></div>`;
   }
   if (!s.session) return html`<div class="boot">Yükleniyor…</div>`;
   let view;
-  if (desktop && NOT_PORTED[s.route]) view = html`<${NotPortedView} route=${s.route} />`;
-  else if (desktop && !s.session.connected) view = html`<${NotConnectedView} />`;
-  else if (s.route === "welcome") view = html`<${WelcomeView} />`;
+  if (firstRun || s.route === "welcome") view = html`<${WelcomeView} />`;
+  else if (desktop && NOT_PORTED[s.route]) view = html`<${NotPortedView} route=${s.route} />`;
   else if (s.route === "record") view = html`<${RecordView} />`;
   else if (s.route === "documents") view = html`<${DocumentsView} />`;
   else if (s.route === "excel") view = html`<${ExcelView} />`;

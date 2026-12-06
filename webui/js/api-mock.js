@@ -6,17 +6,20 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const hasVal = (v) => (Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null && String(v).trim() !== "");
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const NOT_ADMIN = new URLSearchParams(location.search).has("user");
+// ?new starts as on a fresh computer: no project connected yet.
+const FRESH = new URLSearchParams(location.search).has("new");
 
 const state = {
-  project: "17", dag: "marmara", dagSelection: ["marmara"], lastSync: "Bugün 09:30", nextId: 15,
+  projects: FRESH ? [] : clone(D.PROJECTS), checked: null,
+  project: FRESH ? null : "17", dag: "marmara", dagSelection: ["marmara"], lastSync: FRESH ? null : "Bugün 09:30", nextId: 15,
   tcIndex: { "10000000146": "17-6" },
   // Older records nobody has bound to a patient yet.
   unlinked: new Set(["17-2", "17-7", "17-9", "17-12"]),
 };
 const inView = (r) => !projectOf().dags.length || state.dagSelection.includes(r.dag);
 
-const projectOf = () => D.PROJECTS.find((p) => p.id === state.project);
-const dagName = (id) => projectOf().dags.find((d) => d.id === id)?.name || "Grup yok";
+const projectOf = () => state.projects.find((p) => p.id === state.project);
+const dagName = (id, p = projectOf()) => p.dags.find((d) => d.id === id)?.name || "Grup yok";
 const eventOf = (id) => D.EVENTS.find((e) => e.id === id);
 const ctxOf = (key) => {
   const [event, ei, form, fi] = key.split(":");
@@ -78,10 +81,18 @@ function dynamicChoices(id, field) {
 export const mockApi = {
   async session() {
     const p = projectOf();
+    const projects = state.projects.map((x) => ({ id: x.id, name: x.name, user: x.user, dagName: x.dag ? dagName(x.dag, x) : null, pending: x.id === "17" ? 4 : 0 }));
+    if (!p) {
+      return {
+        connected: false, desktop: false, project: null, projects, user: null, dag: null, dagName: null, dags: [], dagSelection: [],
+        canSwitchDag: false, isAdmin: false, canBulkLink: false, pending: 0, pendingRecords: 0, lastSync: state.lastSync,
+        apiUrl: D.API_URL, apiUrlLocked: true, version: "0.3.0-dev",
+      };
+    }
     const pending = D.RECORDS.filter((r) => inView(r) && r.state !== "conflict").reduce((n, r) => n + (r.pending || 0), 0);
     return {
       connected: true, desktop: false, pendingRecords: D.RECORDS.filter((r) => r.pending).length,
-      project: { id: p.id, name: p.name }, projects: D.PROJECTS.map(({ id, name, user, dag }) => ({ id, name, user, dagName: dag ? dagName(dag) : "Grup yok" })),
+      project: { id: p.id, name: p.name }, projects,
       user: p.user, dag: state.dag, dagName: dagName(state.dag), dags: p.dags, canSwitchDag: p.canSwitchDag,
       dagSelection: p.dags.length ? state.dagSelection : [],
       lastSync: state.lastSync, pending, apiUrl: D.API_URL, apiUrlLocked: true, version: "0.3.0-dev", channel: "early",
@@ -318,10 +329,43 @@ export const mockApi = {
     return clone(D.EXCEL_RESULTS);
   },
 
-  async validateToken(token) {
+  // Any 32-character key connects the sample project 31; one starting with 0 is refused.
+  async checkConnection(token) {
     await wait(800);
-    if (token.trim().length < 8) throw new Error("Anahtar geçersiz görünüyor. REDCap'ten kopyaladığınız 32 karakterlik anahtarı yapıştırın.");
-    return { projectId: "31", projectName: "Mesane Tümörü Kayıt Projesi", user: "dr.ornek", dagName: "Marmara Üroloji" };
+    state.checked = null;
+    if (!/^[0-9A-Fa-f]{32}$/.test(token.trim())) {
+      throw Object.assign(new Error("Bu bir REDCap API anahtarına benzemiyor: anahtar 32 harf ve rakamdan oluşur. REDCap'te projenin API sayfasından olduğu gibi kopyalayın."), { code: "bad_token" });
+    }
+    if (token.startsWith("0")) {
+      throw Object.assign(new Error("REDCap bu API anahtarını kabul etmedi. Anahtarı eksiksiz kopyaladığınızdan ve bu sunucuya ait olduğundan emin olun; anahtar REDCap'te yenilendiyse yenisini kullanın."), { code: "token_refused" });
+    }
+    state.checked = { id: "31", name: "Mesane Tümörü Kayıt Projesi", user: "dr.ornek", dag: "", canSwitchDag: false, dags: [] };
+    return { projectId: "31", projectName: state.checked.name, user: "dr.ornek", dagName: null, apiImport: true, apiExport: true,
+      known: state.projects.some((x) => x.id === "31") };
+  },
+  async saveConnection() {
+    await wait(1200);
+    const p = state.checked;
+    if (!p) throw Object.assign(new Error("Önce bağlantıyı kontrol edin."), { code: "not_checked" });
+    const replaced = state.projects.some((x) => x.id === p.id);
+    state.projects = [...state.projects.filter((x) => x.id !== p.id), p];
+    state.project = p.id;
+    state.checked = null;
+    return { projectId: p.id, projectName: p.name, replaced, warning: null, session: await mockApi.session() };
+  },
+  async removeProject(id) {
+    await wait(250);
+    state.projects = state.projects.filter((x) => x.id !== id);
+    if (state.project === id) state.project = state.projects[0]?.id || null;
+    return mockApi.session();
+  },
+  async refreshMetadata() {
+    await wait(1100);
+    return { forms: Object.keys(D.FORMS).length, fields: D.allFields().length };
+  },
+  async appInfo() {
+    await wait(150);
+    return { version: "0.3.0-dev", dataDir: "/Users/ornek/LLMExtractor/data", logFile: "/Users/ornek/LLMExtractor/data/llm_extractor.log", updates: true, installed: true };
   },
 
   // Bulk T.C. linking (administrators). The prototype's file has 1 240 rows; the
@@ -396,6 +440,9 @@ export const mockApi = {
   async saveBulkReport() { await wait(200); return "/Users/ornek/Masaüstü/tc_yukleme_raporu.csv"; },
 
   async testModel() { await wait(900); return { ok: true, latencyMs: 820 }; },
-  async checkUpdates() { await wait(900); return { latest: true }; },
+  async checkUpdates() { await wait(900); return { current: "0.3.0-dev", newer: false, version: null, notes: "" }; },
+  async installUpdate() { await wait(200); return true; },
+  async openDataFolder() { await wait(100); return true; },
+  async openLogFile() { await wait(100); return true; },
   async openClassic() { await wait(200); return true; },
 };

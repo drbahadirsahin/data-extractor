@@ -31,16 +31,19 @@ export function openRecord(id) {
 
 export const refreshSession = async () => set({ session: await api.session() });
 
+// The sync report, or null when it failed (the user has been told).
 export async function runSync() {
-  if (S.syncing) return;
+  if (S.syncing) return null;
   set({ syncing: { done: 0, total: 0 } });
   try {
     // With several groups the server is visited once per group.
     const report = await api.sync((kind, done, total, name) => kind === "dag" && total > 1 && set({ syncing: { done, total, label: name } }));
     toast(`${report.checked} kayıt kontrol edildi, ${report.pulled} kayıt güncellendi.` + (report.conflicts ? ` ${report.conflicts} kayıtta çakışma var.` : "") +
       (report.identityError ? ` Hasta kimliği dizini güncellenemedi: ${report.identityError}` : ""), report.conflicts || report.identityError ? "warn" : "ok");
+    return report;
   } catch (err) {
     toast(errorText(err), "danger");
+    return null;
   } finally {
     set({ syncing: null });
     await refreshSession();

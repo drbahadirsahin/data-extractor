@@ -7,14 +7,45 @@ Shared by the classic Qt screens and the web interface. Network calls go through
 from __future__ import annotations
 
 import logging
+import re
+from pathlib import Path
 from typing import Any, Callable
 
+import workspace_flow
+from llm_settings import default_llm_settings
 from redcap_client import RedcapClient, has_redcap_user_context_value, load_redcap_user_context_module_config
 from release_profile import app_version
 from services.errors import ServiceError
+from services.redcap_errors import redcap_error_text
 from settings_store import RedcapProjectToken
 
 NO_DAG_ID = "__none__"
+TOKEN_PATTERN = re.compile(r"[0-9A-Fa-f]{32}")
+
+
+def build_redcap_token_secret_name(project_id: str | None) -> str:
+    suffix = str(project_id or "default").strip() or "default"
+    return f"redcap_api_token_{suffix}"
+
+
+def connection_error(exc: Exception, failed: str = "REDCap bağlantısı kurulamadı", code: str = "connect_failed") -> ServiceError:
+    """A failed REDCap call, told in plain words."""
+    raw = str(exc)
+    low = raw.lower()
+    if re.search(r"\bhttp (401|403)\b", low):
+        return ServiceError(
+            "REDCap bu API anahtarını kabul etmedi. Anahtarı eksiksiz kopyaladığınızdan ve bu sunucuya ait "
+            "olduğundan emin olun; anahtar REDCap'te yenilendiyse yenisini kullanın.",
+            code="token_refused",
+        )
+    if "tried these endpoints" in low:
+        return ServiceError("Bu adreste REDCap API'si bulunamadı. Sunucu adresini kontrol edin.", code="not_redcap")
+    if low.startswith("redcap api request failed:") or isinstance(exc, OSError):
+        return ServiceError(
+            "REDCap sunucusuna ulaşılamadı. İnternet bağlantınızı ve sunucu adresini kontrol edin.",
+            code="unreachable",
+        )
+    return ServiceError(f"{failed}: {redcap_error_text(raw)}", code=code)
 
 
 def apply_user_context_to_project_token(project: RedcapProjectToken, context: Any) -> None:
@@ -127,6 +158,9 @@ class ProjectService:
     def __init__(self, runtime: Any, *, client_factory: Callable[..., Any] = RedcapClient) -> None:
         self.runtime = runtime
         self.client_factory = client_factory
+        # The connection last checked in Settings, until it is saved: its token stays here
+        # rather than going back and forth through the page.
+        self._checked: dict[str, Any] | None = None
 
     @property
     def settings(self) -> Any:
@@ -209,11 +243,7 @@ class ProjectService:
         for project in self.settings.redcap.saved_project_tokens:
             if project.project_id != str(project_id):
                 continue
-            redcap = self.settings.redcap
-            redcap.api_url = project.api_url
-            redcap.selected_project_id = project.project_id
-            redcap.selected_project_name = project.project_name
-            redcap.selected_project_token_secret_name = project.token_secret_name
+            self._select(project)
             self.runtime.settings_store.save(self.settings)
             self.refresh_user_context(project)
             return project
@@ -238,6 +268,176 @@ class ProjectService:
             return False
         self._store_user_context(project.project_id, context)
         return True
+
+    # ---------- connecting projects ----------
+    def configured_api_url(self) -> str | None:
+        """The server address the institution set in app_config, if it set one."""
+        app_config = self.runtime.app_config or {}
+        redcap_config = app_config.get("redcap") if isinstance(app_config.get("redcap"), dict) else {}
+        return str(redcap_config.get("api_url") or "").strip() or None
+
+    def check_connection(self, token: str, api_url: str | None = None) -> dict[str, Any]:
+        """Ask REDCap which project and user a token belongs to; nothing is saved yet."""
+        self._checked = None
+        token = str(token or "").strip()
+        url = self.configured_api_url() or str(api_url or "").strip() or str(self.settings.redcap.api_url or "").strip()
+        if not url:
+            raise ServiceError("REDCap sunucu adresini yazın.", code="no_api_url")
+        if not re.match(r"https?://", url, re.I):
+            raise ServiceError("Sunucu adresi https:// ile başlamalı.", code="bad_api_url")
+        if not TOKEN_PATTERN.fullmatch(token):
+            raise ServiceError(
+                "Bu bir REDCap API anahtarına benzemiyor: anahtar 32 harf ve rakamdan oluşur. "
+                "REDCap'te projenin API sayfasından olduğu gibi kopyalayın.",
+                code="bad_token",
+            )
+        client = self.client_factory(api_url=url, api_token=token)
+        try:
+            project = client.get_project()
+        except Exception as exc:  # noqa: BLE001 - every failure is told to the user
+            logging.info("Token check failed: %s", type(exc).__name__)
+            raise connection_error(exc) from exc
+        if project is None:
+            raise ServiceError("Bu anahtarla erişilebilen bir REDCap projesi bulunamadı.", code="no_project_for_token")
+        context = self._fetch_user_context(client)
+        self._checked = {"api_url": url, "token": token, "project": project, "context": context}
+        known = any(item.project_id == str(project.project_id) for item in self.settings.redcap.saved_project_tokens)
+        return {
+            "projectId": str(project.project_id),
+            "projectName": project.project_title,
+            "user": getattr(context, "username", None),
+            "dagName": getattr(context, "data_access_group", None) or getattr(context, "data_access_group_unique_name", None),
+            "apiImport": getattr(context, "api_import", None),
+            "apiExport": getattr(context, "api_export", None),
+            "known": known,
+        }
+
+    def _fetch_user_context(self, client: Any) -> Any:
+        """Who the token's user is: from the TC Identity Guard module when it is on, else REDCap's own API."""
+        module_config = load_redcap_user_context_module_config(self.runtime.app_config)
+        if module_config.can_request:
+            try:
+                context = client.get_external_module_user_context(prefix=module_config.prefix, action=module_config.action)
+                if has_redcap_user_context_value(context):
+                    return context
+            except Exception as exc:  # noqa: BLE001
+                logging.info("External module user context request failed: %s", type(exc).__name__)
+        try:
+            context = client.get_user_context()
+        except Exception:  # noqa: BLE001
+            return None
+        return context if has_redcap_user_context_value(context) else None
+
+    def save_checked_connection(self) -> dict[str, Any]:
+        """Keep the connection last checked and make it the active project.
+
+        Also prepares the project's form definitions on this computer. The connection is
+        kept even when that fails; the answer then carries a warning.
+        """
+        checked = self._checked
+        if checked is None:
+            raise ServiceError("Önce bağlantıyı kontrol edin.", code="not_checked")
+        project = checked["project"]
+        project_id = str(project.project_id)
+        secret_name = build_redcap_token_secret_name(project_id)
+        self.runtime.secrets_store.set(secret_name, checked["token"])
+        redcap = self.settings.redcap
+        replaced = any(item.project_id == project_id for item in redcap.saved_project_tokens)
+        token = RedcapProjectToken(
+            api_url=checked["api_url"],
+            project_id=project_id,
+            project_name=project.project_title,
+            token_secret_name=secret_name,
+        )
+        apply_user_context_to_project_token(token, checked["context"])
+        upsert_project_token(redcap.saved_project_tokens, token)
+        self._select(token)
+        self.settings.first_run_completed = True
+        self.runtime.settings_store.save(self.settings)
+        self._checked = None
+
+        warning = None
+        try:
+            config_path = workspace_flow.ensure_project_config(
+                app_home=self.runtime.app_home,
+                project_id=project_id,
+                project_name=project.project_title,
+                api_url=checked["api_url"],
+                api_token=checked["token"],
+                default_llm_settings=default_llm_settings(self.runtime),
+                project_defaults=(self.runtime.app_config or {}).get("project_defaults", {}),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logging.error("Project config could not be prepared: %s", type(exc).__name__)
+            warning = (
+                "Proje kaydedildi, ancak form tanımları indirilemedi. Bağlantı düzelince Ayarlar'dan "
+                f"“Form tanımlarını yenile”yi kullanın. ({redcap_error_text(exc)})"
+            )
+        else:
+            self.settings.preferred_project_config_path = str(config_path)
+            self.runtime.settings_store.save(self.settings)
+        return {"projectId": project_id, "projectName": project.project_title, "replaced": replaced, "warning": warning}
+
+    def remove_project(self, project_id: str) -> RedcapProjectToken | None:
+        """Forget a project and its token on this computer. Returns the project active afterwards.
+
+        The local copies of its records stay, so connecting it again carries on where it was.
+        """
+        redcap = self.settings.redcap
+        project = next((item for item in redcap.saved_project_tokens if item.project_id == str(project_id)), None)
+        if project is None:
+            raise ServiceError("Bu proje kayıtlı projeler arasında yok.", code="unknown_project")
+        redcap.saved_project_tokens = [item for item in redcap.saved_project_tokens if item is not project]
+        self.runtime.secrets_store.delete(project.token_secret_name)
+        if redcap.selected_project_id == project.project_id:
+            replacement = redcap.saved_project_tokens[0] if redcap.saved_project_tokens else None
+            if replacement is not None:
+                self._select(replacement)
+            else:
+                redcap.api_url = self.configured_api_url()
+                redcap.selected_project_id = None
+                redcap.selected_project_name = None
+                redcap.selected_project_token_secret_name = None
+            self.settings.preferred_project_config_path = None
+        self.runtime.settings_store.save(self.settings)
+        return self.current()
+
+    def _select(self, project: RedcapProjectToken) -> None:
+        redcap = self.settings.redcap
+        redcap.api_url = project.api_url
+        redcap.selected_project_id = project.project_id
+        redcap.selected_project_name = project.project_name
+        redcap.selected_project_token_secret_name = project.token_secret_name
+
+    def refresh_metadata(self) -> dict[str, int]:
+        """Download the active project's form definitions again, after a change in REDCap."""
+        project = self.require_current()
+        token = self.token(project)
+        managed_dir = (Path(self.runtime.app_home).expanduser().resolve() / "projects").resolve()
+        try:
+            config_path = workspace_flow.ensure_project_config(
+                app_home=self.runtime.app_home,
+                project_id=project.project_id,
+                project_name=project.project_name,
+                api_url=project.api_url,
+                api_token=token,
+                default_llm_settings=default_llm_settings(self.runtime),
+                project_defaults=(self.runtime.app_config or {}).get("project_defaults", {}),
+            )
+            if managed_dir not in Path(config_path).resolve().parents:
+                raise ServiceError(
+                    f"Bu projenin dosyası uygulama klasörünün dışında ({config_path}); form tanımları orada elle güncellenir.",
+                    code="config_not_managed",
+                )
+            counts = workspace_flow.refresh_project_metadata(config_path, api_url=project.api_url, api_token=token)
+        except ServiceError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logging.error("Form definitions refresh failed: %s", type(exc).__name__)
+            raise connection_error(exc, "Form tanımları yenilenemedi", "metadata_refresh_failed") from exc
+        self.settings.preferred_project_config_path = str(config_path)
+        self.runtime.settings_store.save(self.settings)
+        return counts
 
     def can_switch_dag(self, project: RedcapProjectToken | None = None) -> bool:
         """Whether the server lets this user move between their groups."""

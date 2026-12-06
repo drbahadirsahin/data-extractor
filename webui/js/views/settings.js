@@ -1,24 +1,26 @@
-import { html, useState } from "../lib.js";
+import { html, useState, useEffect } from "../lib.js";
 import { icon } from "../icons.js";
-import { api, data as D } from "../api.js";
-import { useStore, toast, go, openModal, closeModal, set } from "../store.js";
-import { Seg, Modal, confirmBox, editRules, ruleSummary } from "../ui.js";
+import { api, data as D, desktop } from "../api.js";
+import { useStore, toast, go, openModal, closeModal, set, bump } from "../store.js";
+import { Seg, Modal, confirmBox, editRules, ruleSummary, errorText, fmtWhen } from "../ui.js";
 import { runSync } from "./records.js";
 
+// The AI model and scan instructions belong with document import and move together with it.
 const SECTIONS = [
-  { code: "redcap", label: "REDCap bağlantısı", icon: "database" },
+  { code: "redcap", label: "REDCap bağlantısı", icon: "database", ported: true },
   { code: "model", label: "Yapay zekâ modeli", icon: "chip" },
   { code: "rules", label: "Alanlar ve talimatlar", icon: "rules" },
-  { code: "app", label: "Uygulama", icon: "app" },
+  { code: "app", label: "Uygulama", icon: "app", ported: true },
 ];
 
 export function SettingsView() {
   const [sec, setSec] = useState("redcap");
+  const sections = SECTIONS.filter((s) => s.ported || !desktop);
   return html`<div class="page"><div class="page-in">
-    <div class="page-head"><div><h1>Ayarlar</h1><p class="sub">Bağlantılar, yapay zekâ ve uygulama tercihleri.</p></div></div>
+    <div class="page-head"><div><h1>Ayarlar</h1><p class="sub">${desktop ? "REDCap bağlantıları ve uygulama bilgileri." : "Bağlantılar, yapay zekâ ve uygulama tercihleri."}</p></div></div>
     <div class="settings">
       <nav class="subnav" aria-label="Ayar bölümleri">
-        ${SECTIONS.map((s) => html`<button aria-current=${sec === s.code} onClick=${() => setSec(s.code)}>${icon(s.icon)} ${s.label}</button>`)}
+        ${sections.map((s) => html`<button aria-current=${sec === s.code} onClick=${() => setSec(s.code)}>${icon(s.icon)} ${s.label}</button>`)}
       </nav>
       <div class="stack">
         ${sec === "redcap" && html`<${RedcapSettings} />`}
@@ -30,42 +32,73 @@ export function SettingsView() {
   </div></div>`;
 }
 
-export function TokenForm({ onSaved, compact }) {
+// Connect a project with its API token: check it first, then keep it.
+// The token goes to Python once, for the check; saving uses the one checked there.
+export function TokenForm({ onSaved }) {
   const s = useStore();
+  const locked = !!s.session?.apiUrlLocked;
+  const [url, setUrl] = useState(s.session?.apiUrl || "");
   const [token, setToken] = useState("");
   const [show, setShow] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState("");
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
-  const test = async () => {
-    setBusy(true); setError(""); setResult(null);
-    try { setResult(await api.validateToken(token)); } catch (e) { setError(e.message); }
-    setBusy(false);
+  const reset = () => { setResult(null); setError(""); };
+  const check = async () => {
+    setBusy("check"); reset();
+    try { setResult(await api.checkConnection(token, locked ? null : url.trim())); } catch (e) { setError(errorText(e)); }
+    setBusy("");
+  };
+  const save = async () => {
+    setBusy("save"); setError("");
+    try {
+      const r = await api.saveConnection();
+      set({ session: r.session, records: [], recordId: null, form: null });
+      bump();
+      toast(r.replaced ? `${r.projectName}: API anahtarı yenilendi.` : `${r.projectName} bağlandı.`, "ok");
+      if (r.warning) toast(r.warning, "warn");
+      setToken(""); setResult(null);
+      onSaved && onSaved(r);
+    } catch (e) { setError(errorText(e)); }
+    setBusy("");
   };
   return html`<div>
     <div class="fld">
       <label for="api-url">REDCap sunucu adresi</label>
-      <div class="with-icon"><input id="api-url" class="input" readonly value=${s.session?.apiUrl || ""} />${icon("lock")}</div>
-      <span class="help">Kurumunuz tarafından ayarlandı.</span>
+      ${locked
+        ? html`<div class="with-icon"><input id="api-url" class="input" readonly value=${s.session?.apiUrl || ""} />${icon("lock")}</div>
+            <span class="help">Kurumunuz tarafından ayarlandı.</span>`
+        : html`<input id="api-url" class="input" type="url" spellcheck="false" placeholder="https://redcap.kurumunuz.org/api/"
+              value=${url} onInput=${(e) => { setUrl(e.target.value); reset(); }} />
+            <span class="help">REDCap'in API adresi; çoğunlukla sonu <code>/api/</code> ile biter.</span>`}
     </div>
     <div class="fld">
       <label for="api-token">API anahtarı (token)</label>
       <div style="display:flex;gap:8px">
         <input id="api-token" class="input" type=${show ? "text" : "password"} autocomplete="off" spellcheck="false" style="font-family:var(--mono)"
-          placeholder="REDCap'ten kopyaladığınız anahtarı yapıştırın" value=${token} onInput=${(e) => { setToken(e.target.value.trim()); setResult(null); }} />
+          placeholder="REDCap'ten kopyaladığınız anahtarı yapıştırın" value=${token}
+          onInput=${(e) => { setToken(e.target.value.trim()); reset(); }}
+          onKeyDown=${(e) => e.key === "Enter" && token && !busy && !result && check()} />
         <button class="btn" type="button" onClick=${() => setShow(!show)} aria-pressed=${show}>${icon("eye")} ${show ? "Gizle" : "Göster"}</button>
       </div>
       <span class="help">REDCap'te projenin “API” sayfasından alınır. Anahtar bu bilgisayarda şifreli saklanır.</span>
-      ${error && html`<span class="err">${error}</span>`}
+      ${error && html`<span class="err" role="alert">${error}</span>`}
     </div>
     ${result && html`<div class="result-card">
       <strong>${icon("check")} Bağlantı başarılı</strong>
-      <dl><dt>Proje</dt><dd>${result.projectName} (${result.projectId})</dd><dt>Kullanıcı</dt><dd>${result.user}</dd><dt>Grup</dt><dd>${result.dagName}</dd></dl>
+      <dl><dt>Proje</dt><dd>${result.projectName} (${result.projectId})</dd>
+        <dt>Kullanıcı</dt><dd>${result.user || "bilinmiyor"}</dd>
+        <dt>Grup</dt><dd>${result.dagName || "Grup yok"}</dd></dl>
     </div>`}
+    ${result && result.known && html`<div class="notice info">${icon("info")}<div class="txt">Bu proje zaten bağlı. Kaydederseniz API anahtarı bu yenisiyle değiştirilir.</div></div>`}
+    ${result && result.apiExport === false && html`<div class="notice warn">${icon("alert")}<div class="txt"><strong>Veri indirme yetkisi yok.</strong>
+      <span> Bu anahtarın REDCap'te “API Export” yetkisi olmadığı için kayıtlar bilgisayara indirilemez. Proje yöneticinizden bu yetkiyi isteyin.</span></div></div>`}
+    ${result && result.apiImport === false && html`<div class="notice warn">${icon("alert")}<div class="txt"><strong>Veri gönderme yetkisi yok.</strong>
+      <span> Kayıtları görebilirsiniz ama değişiklikleriniz REDCap'e gönderilemez (“API Import” yetkisi gerekir).</span></div></div>`}
     <div style="display:flex;gap:10px;flex-wrap:wrap">
       ${result
-        ? html`<button class="btn primary" onClick=${() => { toast(`${result.projectName} kaydedildi.`, "ok"); onSaved && onSaved(result); setToken(""); setResult(null); }}>${icon("check")} Projeyi kaydet</button>`
-        : html`<button class="btn primary" disabled=${!token || busy} onClick=${test}>${busy ? "Kontrol ediliyor…" : "Bağlantıyı kontrol et"}</button>`}
+        ? html`<button class="btn primary" disabled=${!!busy} onClick=${save}>${icon("check")} ${busy === "save" ? "Form tanımları indiriliyor…" : "Projeyi kaydet"}</button>`
+        : html`<button class="btn primary" disabled=${!token || (!locked && !url.trim()) || !!busy} onClick=${check}>${busy === "check" ? "Kontrol ediliyor…" : "Bağlantıyı kontrol et"}</button>`}
     </div>
   </div>`;
 }
@@ -73,21 +106,61 @@ export function TokenForm({ onSaved, compact }) {
 function RedcapSettings() {
   const s = useStore();
   const ses = s.session;
-  const [adding, setAdding] = useState(false);
+  const [adding, setAdding] = useState(!ses.projects.length);
+  const [refreshing, setRefreshing] = useState(false);
+  const activate = async (p) => {
+    try {
+      set({ session: await api.setProject(p.id), records: [], recordId: null, form: null });
+      bump();
+      toast(p.name + " etkin proje yapıldı.", "ok");
+    } catch (err) { toast(errorText(err), "danger"); }
+  };
+  const remove = async (p) => {
+    const pending = p.pending ? ` Bu projede henüz gönderilmemiş ${p.pending} değişiklik var; proje yeniden bağlanana kadar gönderilemez.` : "";
+    const answer = await confirmBox({
+      title: "Projeyi kaldır",
+      body: `${p.name} bağlantısı ve bu bilgisayardaki API anahtarı silinecek. REDCap'teki veriler etkilenmez. Kayıtların bu bilgisayardaki kopyaları silinmez; projeyi yeniden bağladığınızda kaldığınız yerden devam edersiniz.${pending}`,
+      ok: "Kaldır", tone: "danger",
+    });
+    if (answer !== "ok") return;
+    try {
+      const session = await api.removeProject(p.id);
+      set({ session, records: [], recordId: null, form: null });
+      bump();
+      toast(`${p.name} kaldırıldı.`, "ok");
+      if (!session.projects.length) setAdding(true);
+    } catch (err) { toast(errorText(err), "danger"); }
+  };
+  const refresh = async () => {
+    setRefreshing(true);
+    try {
+      const r = await api.refreshMetadata();
+      set({ form: null });
+      bump();
+      toast(`Form tanımları yenilendi: ${r.forms} form, ${r.fields} alan.`, "ok");
+    } catch (err) { toast(errorText(err), "danger"); }
+    setRefreshing(false);
+  };
   return html`
     <section class="panel">
       <header class="panel-h"><div><h2>Bağlı projeler</h2><p class="sub">Her proje kendi API anahtarıyla bağlanır.</p></div>
-        <button class="btn" onClick=${() => setAdding(!adding)}>${icon("plus")} Proje bağla</button></header>
-      ${ses.projects.map((p) => html`<div class="proj-row">
+        <button class="btn" aria-expanded=${adding} onClick=${() => setAdding(!adding)}>${icon("plus")} Proje bağla</button></header>
+      ${!ses.projects.length && html`<div class="panel-b"><p class="muted">Henüz bağlı proje yok.</p></div>`}
+      ${ses.projects.map((p) => html`<div class="proj-row" key=${p.id}>
         <span class="file-icon" style="background:var(--brand-tint);color:var(--brand)">${icon("database")}</span>
-        <div><strong>${p.name}</strong><small>Proje ${p.id} · ${p.user} · ${p.dagName}</small></div>
-        ${p.id === ses.project.id ? html`<span class="badge b-ok">${icon("check")} Etkin proje</span>`
-          : html`<button class="btn sm" onClick=${async () => { await api.setProject(p.id); set({ session: await api.session() }); toast(p.name + " etkin proje yapıldı.", "ok"); }}>Etkin yap</button>`}
-        <button class="btn sm ghost danger" onClick=${async () => (await confirmBox({ title: "Projeyi kaldır", body: `${p.name} bağlantısı ve bu bilgisayardaki API anahtarı silinecek. REDCap'teki veriler etkilenmez.`, ok: "Kaldır", tone: "danger" })) === "ok" && toast("Prototipte proje kaldırılmaz.", "warn")}>Kaldır</button>
+        <div><strong>${p.name}</strong><small>Proje ${p.id}${p.user ? " · " + p.user : ""}${p.dagName ? " · " + p.dagName : ""}</small>
+          ${p.pending > 0 && html`<small style="color:var(--warn)">${p.pending} değişiklik gönderilmedi</small>`}</div>
+        ${ses.project && p.id === ses.project.id ? html`<span class="badge b-ok">${icon("check")} Etkin proje</span>`
+          : html`<button class="btn sm" onClick=${() => activate(p)}>Etkin yap</button>`}
+        <button class="btn sm ghost danger" onClick=${() => remove(p)}>Kaldır</button>
       </div>`)}
     </section>
     ${adding && html`<section class="panel"><header class="panel-h"><div><h2>Yeni proje bağla</h2></div></header>
       <div class="panel-b"><${TokenForm} onSaved=${() => setAdding(false)} /></div></section>`}
+    ${ses.connected && html`<section class="panel">
+      <header class="panel-h"><div><h2>Form tanımları</h2><p class="sub">REDCap'te ${ses.project.name} formlarına alan eklendiyse ya da formlar değiştiyse buradan yeniden indirin. Bu bilgisayardaki kayıtlar ve ayarlarınız korunur.</p></div>
+        <button class="btn" disabled=${refreshing} onClick=${refresh}>${icon("sync")} ${refreshing ? "İndiriliyor…" : "Form tanımlarını yenile"}</button></header>
+    </section>`}
     ${ses.canSwitchDag && html`<section class="panel">
       <header class="panel-h"><div><h2>Veri erişim grubu</h2><p class="sub">Hangi merkezin kayıtlarıyla çalıştığınızı belirler. Üst çubuktan da değiştirilebilir.</p></div></header>
       <div class="panel-b"><dl class="kv"><dt>Etkin grup</dt><dd>${ses.dagName}</dd><dt>Kullanıcı</dt><dd>${ses.user}</dd></dl></div>
@@ -194,40 +267,65 @@ function RuleSettings() {
 
 function AppSettings() {
   const s = useStore();
-  const [lang, setLang] = useState("tr");
-  const [auto, setAuto] = useState(true);
+  const [info, setInfo] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [update, setUpdate] = useState(null);
+  useEffect(() => { api.appInfo().then(setInfo, (err) => toast(errorText(err), "danger")); }, []);
+  const check = async () => {
+    setBusy(true);
+    try {
+      const r = await api.checkUpdates();
+      setUpdate(r);
+      if (!r.newer) toast("En güncel sürümü kullanıyorsunuz.", "ok");
+    } catch (err) { toast(errorText(err), "danger"); }
+    setBusy(false);
+  };
+  const install = async () => {
+    const answer = await confirmBox({
+      title: "Güncellemeyi kur",
+      body: `Sürüm ${update.version} indirilip kurulacak ve uygulama yeniden başlayacak. Gönderilmemiş değişiklikleriniz bu bilgisayarda kalır.`,
+      ok: "İndir ve yeniden başlat",
+    });
+    if (answer === "ok") api.installUpdate().catch((err) => toast(errorText(err), "danger"));
+  };
+  const open = (fn) => fn().catch((err) => toast(errorText(err), "danger"));
+  if (!info) return html`<section class="panel"><div class="panel-b muted">Yükleniyor…</div></section>`;
   return html`
-    <section class="panel"><header class="panel-h"><div><h2>Dil</h2></div></header>
-      <div class="panel-b"><${Seg} label="Dil" value=${lang} onChange=${(v) => { setLang(v); toast(v === "en" ? "The interface will switch to English after restart." : "Arayüz Türkçe.", "ok"); }} options=${[{ code: "tr", label: "Türkçe" }, { code: "en", label: "English" }]} /></div></section>
-    <section class="panel"><header class="panel-h"><div><h2>Güncellemeler</h2><p class="sub">Sürüm ${s.session.version} · ${s.session.channel} kanalı</p></div>
-        <button class="btn" disabled=${busy} onClick=${async () => { setBusy(true); await api.checkUpdates(); setBusy(false); toast("En güncel sürümü kullanıyorsunuz.", "ok"); }}>${icon("sync")} ${busy ? "Denetleniyor…" : "Güncellemeleri denetle"}</button></header>
-      <div class="panel-b"><label class="check"><input type="checkbox" checked=${auto} onChange=${(e) => setAuto(e.target.checked)} /> Açılışta güncellemeleri otomatik denetle</label></div></section>
-    <section class="panel"><header class="panel-h"><div><h2>Veriler</h2><p class="sub">Uygulama taşınabilir çalışır; kayıtlar ve ayarlar uygulama klasöründe tutulur.</p></div></header>
+    <section class="panel"><header class="panel-h"><div><h2>Güncellemeler</h2><p class="sub">Sürüm ${info.version}</p></div>
+        ${info.updates && html`<button class="btn" disabled=${busy} onClick=${check}>${icon("sync")} ${busy ? "Denetleniyor…" : "Güncellemeleri denetle"}</button>`}</header>
+      <div class="panel-b">
+        ${!info.updates && html`<p class="muted">${info.installed ? "Bu kurulumda otomatik güncelleme kapalı." : "Geliştirme kopyası: güncellemeler yalnızca kurulu uygulamada denetlenir."}</p>`}
+        ${info.updates && !update?.newer && html`<p class="muted">Uygulama her açılışta yeni sürümü kendisi denetler.</p>`}
+        ${update?.newer && html`<div class="notice info" style="margin:0">${icon("download")}<div class="txt"><strong>Yeni sürüm hazır: ${update.version}</strong>${update.notes && html`<span> ${update.notes}</span>`}</div>
+          <button class="btn primary" onClick=${install}>İndir ve yeniden başlat</button></div>`}
+      </div></section>
+    <section class="panel"><header class="panel-h"><div><h2>Veriler</h2><p class="sub">Kayıtların bu bilgisayardaki kopyaları, ayarlar ve günlük dosyası uygulama klasöründe tutulur.</p></div></header>
       <div class="panel-b"><dl class="kv">
-        <dt>Veri klasörü</dt><dd style="font-family:var(--mono);overflow-wrap:anywhere">LLMExtractor/data</dd>
-        <dt>Yerel kayıt sayısı</dt><dd>14</dd>
-        <dt>Son eşitleme</dt><dd>${s.session.lastSync}</dd>
+        <dt>Veri klasörü</dt><dd style="font-family:var(--mono);overflow-wrap:anywhere">${info.dataDir}</dd>
+        <dt>Günlük dosyası</dt><dd style="font-family:var(--mono);overflow-wrap:anywhere">${info.logFile}</dd>
+        <dt>Son eşitleme</dt><dd>${fmtWhen(s.session.lastSync)}</dd>
       </dl>
       <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap">
-        <button class="btn" onClick=${() => toast("Klasör açılıyor…")}>${icon("folder")} Veri klasörünü aç</button>
-        <button class="btn" onClick=${() => toast("Günlük dosyası açılıyor…")}>${icon("doc")} Günlük dosyasını aç</button>
-        <button class="btn ghost" onClick=${() => go("welcome")}>İlk kurulum ekranını göster</button>
+        <button class="btn" onClick=${() => open(api.openDataFolder)}>${icon("folder")} Veri klasörünü aç</button>
+        <button class="btn" onClick=${() => open(api.openLogFile)}>${icon("doc")} Günlük dosyasını aç</button>
+        ${!desktop && html`<button class="btn ghost" onClick=${() => go("welcome")}>İlk kurulum ekranını göster</button>`}
       </div></div></section>`;
 }
 
 // ================= First run =================
+// Shown until a project is connected; after connecting it offers the first download.
 export function WelcomeView() {
   const s = useStore();
-  const [step, setStep] = useState(0);
+  const [step, setStep] = useState(s.session.connected ? 1 : 0);
   const [project, setProject] = useState(null);
   const [syncing, setSyncing] = useState(false);
   const download = async () => {
     setSyncing(true);
-    await runSync();
+    const report = await runSync();
     setSyncing(false);
-    setStep(2);
+    if (report) setStep(2);
   };
+  const pct = s.syncing && s.syncing.total ? Math.round((s.syncing.done / s.syncing.total) * 100) : null;
   return html`<div class="welcome"><div class="welcome-card">
     <h1>Hoş geldiniz</h1>
     <p class="sub">LLM Extractor, REDCap projenize veri girmenizi ve belgelerden bilgi aktarmanızı kolaylaştırır. Başlamak için iki adım yeter.</p>
@@ -235,19 +333,19 @@ export function WelcomeView() {
       <li class=${"wstep" + (step > 0 ? " done" : "")}>
         <span class="n">${step > 0 ? icon("check") : 1}</span>
         <h2>REDCap projenizi bağlayın</h2>
-        <div class="body">${step === 0 ? html`<p class="sub" style="margin-bottom:14px">REDCap yöneticinizin verdiği API anahtarını yapıştırın.</p>
+        <div class="body">${step === 0 ? html`<p class="sub" style="margin-bottom:14px">REDCap'te projenin “API” sayfasındaki anahtarı yapıştırın. Anahtarınız yoksa REDCap yöneticinizden API yetkisi isteyin.</p>
             <${TokenForm} onSaved=${(r) => { setProject(r); setStep(1); }} />`
-          : html`<p class="sub">${project ? project.projectName : s.session.project.name} bağlandı.</p>`}</div>
+          : html`<p class="sub">${project ? project.projectName : s.session.project?.name} bağlandı.</p>`}</div>
       </li>
       <li class=${"wstep" + (step < 1 ? " off" : step > 1 ? " done" : "")}>
         <span class="n">${step > 1 ? icon("check") : 2}</span>
         <h2>Kayıtları bilgisayarınıza indirin</h2>
         <div class="body"><p class="sub" style="margin-bottom:14px">Erişiminiz olan kayıtlar bu bilgisayara kopyalanır; internet kesilse bile çalışmaya devam edebilirsiniz.</p>
-          ${step === 1 && html`<button class="btn primary" disabled=${syncing} onClick=${download}>${icon("download")} ${syncing ? `İndiriliyor… ${s.syncing ? Math.round((s.syncing.done / (s.syncing.total || 1)) * 100) : 0}%` : "Kayıtları indir"}</button>`}</div>
+          ${step === 1 && html`<button class="btn primary" disabled=${syncing} onClick=${download}>${icon("download")} ${syncing ? `İndiriliyor…${pct === null ? "" : ` %${pct}`}` : "Kayıtları indir"}</button>`}</div>
       </li>
     </ol>
     ${step === 2 && html`<div class="notice ok" style="margin-top:16px">${icon("check")}<div class="txt"><strong>Hazırsınız.</strong> Kayıtlarınız indirildi.</div>
       <button class="btn primary" onClick=${() => go("records")}>Kayıtlara git ${icon("arrowRight")}</button></div>`}
-    ${step < 2 && html`<p style="margin-top:20px"><button class="link" onClick=${() => go("records")}>Bu adımı atla ve uygulamayı gez</button></p>`}
+    ${step === 1 && !syncing && html`<p style="margin-top:20px"><button class="link" onClick=${() => go("records")}>Şimdi değil, kayıtlara git</button></p>`}
   </div></div>`;
 }

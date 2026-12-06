@@ -211,7 +211,7 @@ Object.assign(RECORDS.find((r) => r.id === "17-8"), {
   state: "failed",
   sendError: {
     reason: "fields",
-    message: "Değiştirdiğiniz alanlardan bazıları REDCap projesinde artık yok; formlar sunucuda değişmiş olabilir. Projeyi Ayarlar'dan yeniden bağlayıp form tanımlarını yenileyin.",
+    message: "Değiştirdiğiniz alanlardan bazıları REDCap projesinde artık yok; formlar sunucuda değişmiş olabilir. Ayarlar > REDCap bağlantısı bölümünden “Form tanımlarını yenile”yi kullanın.",
     detail: "The following fields were not found in the project as real data fields: izlem_ped",
   },
 });

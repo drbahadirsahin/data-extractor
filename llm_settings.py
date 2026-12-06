@@ -34,3 +34,37 @@ def sanitize_llm_settings(settings: dict[str, Any]) -> dict[str, Any]:
 
 def normalize_provider_name(value: Any) -> str:
     return str(value or "").strip().lower()
+
+
+def default_llm_settings(runtime: Any) -> dict[str, Any]:
+    """The AI settings a newly connected project starts with."""
+    managed_settings = managed_llm_settings_from_config(getattr(runtime, "app_config", None))
+    if managed_settings is not None:
+        return managed_settings
+    inference = runtime.settings.inference
+    provider = inference.selected_provider or runtime.inference_recommendation.mode
+    if provider == "openai_compatible":
+        return {
+            "provider": "openai_compatible",
+            "base_url": inference.openai_compatible_base_url or "",
+            "model": inference.openai_compatible_model or DEFAULT_OPENROUTER_MODEL,
+            "temperature": 0,
+            "max_tokens": 8192,
+            "timeout_seconds": int(inference.timeout_seconds),
+            "api_key_secret_name": inference.api_key_secret_name,
+            "use_json_schema": True,
+        }
+    base_url = inference.local_ollama_base_url
+    if provider == "remote_ollama" and inference.remote_ollama_base_url:
+        base_url = inference.remote_ollama_base_url
+    return {
+        "provider": "ollama",
+        "base_url": base_url,
+        "model": "qwen3.5:9b",
+        "temperature": 0,
+        "max_tokens": 8192,
+        "timeout_seconds": 600,
+        "stream": True,
+        "think": False,
+        "options": {"num_ctx": 32768},
+    }

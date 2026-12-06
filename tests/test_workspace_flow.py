@@ -15,8 +15,87 @@ from workspace_flow import (
     find_project_config_by_project_id,
     get_fields_for_forms,
     load_workspace_bundle,
+    refresh_project_metadata,
     summarize_selection,
 )
+
+API_COLUMNS = [
+    "field_name", "form_name", "section_header", "field_type", "field_label", "select_choices_or_calculations",
+    "field_note", "text_validation_type_or_show_slider_number", "text_validation_min", "text_validation_max",
+    "identifier", "branching_logic", "required_field", "custom_alignment", "question_number", "matrix_group_name",
+    "matrix_ranking", "field_annotation",
+]
+
+
+def api_dictionary(*rows: tuple[str, str, str, str]) -> str:
+    lines = [",".join(API_COLUMNS)]
+    for field, form, kind, label in rows:
+        lines.append(",".join([field, form, "", kind, label] + [""] * (len(API_COLUMNS) - 5)))
+    return "\n".join(lines) + "\n"
+
+
+class RefreshProjectMetadataTests(unittest.TestCase):
+    """Forms changed in REDCap reach the app without losing what the user set."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.old_dictionary = api_dictionary(("record_id", "demo", "text", "Kayıt"), ("age", "demo", "text", "Yaş"))
+        (self.root / "dictionary.csv").write_text(self.old_dictionary, encoding="utf-8")
+        blank = json.loads((Path(__file__).resolve().parents[1] / "project_config_blank.json").read_text(encoding="utf-8"))
+        blank.update(
+            {
+                "project_id": "17",
+                "project_name": "Prostat",
+                "dictionary_path": "dictionary.csv",
+                "dictionary_legend": {name: name for name in ["field_name", "form_name", "field_type", "field_label"]},
+                "form_labels": {"demo": "Demografi"},
+                "event_labels": {"visit_arm_1": "Vizit"},
+                "field_overrides": {"age": {"note": "Yıl olarak"}},
+                "append_fields": [{"field_name": "ek_alan"}],
+                "target_forms": ["demo"],
+            }
+        )
+        self.config = self.root / "project_config_17.json"
+        self.config.write_text(json.dumps(blank, ensure_ascii=False), encoding="utf-8")
+
+    def refresh(self, dictionary: str, *, events=None):
+        with (
+            patch("workspace_flow.RedcapClient.export_metadata_csv", return_value=dictionary),
+            patch("workspace_flow.RedcapClient.export_instruments", return_value={"demo": "Demografi", "lab": "Laboratuvar"}),
+            patch("workspace_flow.RedcapClient.export_event_labels", side_effect=events or RuntimeError("classic project")),
+            patch("workspace_flow.RedcapClient.export_repeating_forms", return_value=["lab"]),
+            patch("workspace_flow.RedcapClient.export_repeating_form_event_map", return_value={}),
+            patch("workspace_flow.RedcapClient.export_repeating_events", return_value=[]),
+            patch("workspace_flow.RedcapClient.export_form_event_mapping", return_value={}),
+        ):
+            return refresh_project_metadata(self.config, api_url="https://redcap.example/api/", api_token="secret")
+
+    def test_new_forms_arrive_and_the_users_settings_stay(self) -> None:
+        new = api_dictionary(
+            ("record_id", "demo", "text", "Kayıt"), ("age", "demo", "text", "Yaş"), ("psa", "lab", "text", "PSA")
+        )
+        self.assertEqual(self.refresh(new), {"forms": 2, "fields": 3})
+        self.assertEqual((self.root / "dictionary.csv").read_text(encoding="utf-8"), new)
+        payload = json.loads(self.config.read_text(encoding="utf-8"))
+        self.assertEqual(payload["form_labels"], {"demo": "Demografi", "lab": "Laboratuvar"})
+        self.assertEqual(payload["repeating_forms"], ["lab"])
+        self.assertEqual(payload["event_labels"], {"visit_arm_1": "Vizit"})  # its export failed: kept
+        self.assertEqual(payload["field_overrides"], {"age": {"note": "Yıl olarak"}})
+        self.assertEqual(payload["append_fields"], [{"field_name": "ek_alan"}])
+        self.assertEqual(payload["target_forms"], ["demo"])
+        self.assertEqual(payload["dictionary_legend"]["choices"], "select_choices_or_calculations")
+        self.assertEqual(load_workspace_bundle(self.config, data_entry=True).field_names_for_form("lab"), ["psa"])
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["dictionary.csv", "project_config_17.json"])
+
+    def test_an_unreadable_answer_changes_nothing(self) -> None:
+        before = self.config.read_text(encoding="utf-8")
+        with self.assertRaises(Exception):
+            self.refresh("<html>maintenance</html>\n")
+        self.assertEqual((self.root / "dictionary.csv").read_text(encoding="utf-8"), self.old_dictionary)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), before)
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["dictionary.csv", "project_config_17.json"])
 
 
 class WorkspaceFlowTests(unittest.TestCase):

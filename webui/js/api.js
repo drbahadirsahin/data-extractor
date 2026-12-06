@@ -43,11 +43,21 @@ const desktopApi = {
     call("bulkLinkIdentity", path, sheet || null, recordCol, tcCol, !!skipLinked, onProgress),
   saveBulkReport: () => call("saveBulkReport"),
 
+  // Settings: projects and the app.
+  checkConnection: (token, apiUrl) => call("checkConnection", token, apiUrl || null),
+  saveConnection: () => call("saveConnection"),
+  removeProject: (id) => call("removeProject", id),
+  refreshMetadata: () => call("refreshMetadata"),
+  appInfo: () => call("appInfo"),
+  checkUpdates: () => call("checkUpdates"),
+  installUpdate: () => call("installUpdate"),
+  openDataFolder: () => call("openDataFolder"),
+  openLogFile: () => call("openLogFile"),
+
   openClassic: () => call("openClassic"),
 
   // Not moved to the new interface yet; their screens point to the classic window.
-  aiFill: notYet, scan: notYet, submit: notYet, excelImport: notYet,
-  validateToken: notYet, testModel: notYet, checkUpdates: notYet,
+  aiFill: notYet, scan: notYet, submit: notYet, excelImport: notYet, testModel: notYet,
 };
 
 export const api = desktop ? desktopApi : mockApi;

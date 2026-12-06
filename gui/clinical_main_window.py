@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from llm_settings import DEFAULT_OPENROUTER_MODEL, managed_llm_settings_from_config
+from llm_settings import managed_llm_settings_from_config
+from llm_settings import default_llm_settings as build_default_llm_settings  # noqa: F401 - used here and by tests
 from runtime_context import RuntimeContext
 from gui.i18n import tr
 from release_profile import app_version, show_advanced_ui
@@ -18,6 +19,7 @@ from redcap_client import (
 from settings_store import RedcapProjectToken
 from services.projects import (  # noqa: F401 - re-exported for older callers and tests
     apply_user_context_to_project_token,
+    build_redcap_token_secret_name,
     normalize_dag_option,
     redcap_dag_option_to_dict,
     upsert_project_token,
@@ -43,39 +45,6 @@ CLINICAL_NAV_ICONS = {
 
 def clinical_asset_path(filename: str) -> str:
     return str(Path(__file__).with_name("assets") / filename)
-
-
-def build_default_llm_settings(runtime: RuntimeContext) -> dict[str, Any]:
-    managed_settings = managed_llm_settings_from_config(getattr(runtime, "app_config", None))
-    if managed_settings is not None:
-        return managed_settings
-    inference = runtime.settings.inference
-    provider = inference.selected_provider or runtime.inference_recommendation.mode
-    if provider == "openai_compatible":
-        return {
-            "provider": "openai_compatible",
-            "base_url": inference.openai_compatible_base_url or "",
-            "model": inference.openai_compatible_model or DEFAULT_OPENROUTER_MODEL,
-            "temperature": 0,
-            "max_tokens": 8192,
-            "timeout_seconds": int(inference.timeout_seconds),
-            "api_key_secret_name": inference.api_key_secret_name,
-            "use_json_schema": True,
-        }
-    base_url = inference.local_ollama_base_url
-    if provider == "remote_ollama" and inference.remote_ollama_base_url:
-        base_url = inference.remote_ollama_base_url
-    return {
-        "provider": "ollama",
-        "base_url": base_url,
-        "model": "qwen3.5:9b",
-        "temperature": 0,
-        "max_tokens": 8192,
-        "timeout_seconds": 600,
-        "stream": True,
-        "think": False,
-        "options": {"num_ctx": 32768},
-    }
 
 
 class ClinicalMainWindow:
@@ -2601,11 +2570,6 @@ def compact_datetime_text(value: str) -> str:
 def repolish(widget: Any) -> None:
     widget.style().unpolish(widget)
     widget.style().polish(widget)
-
-
-def build_redcap_token_secret_name(project_id: str | None) -> str:
-    suffix = str(project_id or "default").strip() or "default"
-    return f"redcap_api_token_{suffix}"
 
 
 def format_redcap_user_context(context: Any, language: str) -> str:

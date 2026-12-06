@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from services import app_info
 from services.data_entry_service import DataEntryService
 from services.errors import ServiceError
 from services.projects import ProjectService
@@ -49,6 +50,8 @@ class WebApi:
     @expose()
     def session(self) -> dict[str, Any]:
         info = self.projects.session_info()
+        for item in info["projects"]:
+            item["pending"] = len(self.data.store.pending_changes(item["id"]))
         pending = self.data.pending_total()
         info["pending"] = pending["changes"]
         info["pendingRecords"] = pending["records"]
@@ -76,6 +79,68 @@ class WebApi:
         """Which data access groups the record list shows (one or more)."""
         self.data.set_dag_selection([str(item) for item in dag_ids or []])
         return self.session()
+
+    # ---------- settings: projects ----------
+    @expose("checkConnection", kind="job")
+    def check_connection(self, token: str, api_url: str | None = None, progress: Any = None, cancelled: Any = None) -> dict[str, Any]:
+        """Which project and user an API token belongs to; nothing is saved yet."""
+        return self.projects.check_connection(str(token or ""), str(api_url) if api_url else None)
+
+    @expose("saveConnection", kind="job")
+    def save_connection(self, progress: Any = None, cancelled: Any = None) -> dict[str, Any]:
+        """Keep the connection last checked and make it the active project."""
+        result = self.projects.save_checked_connection()
+        self.data.invalidate()
+        result["session"] = self.session()
+        return result
+
+    @expose("removeProject")
+    def remove_project(self, project_id: str) -> dict[str, Any]:
+        self.projects.remove_project(str(project_id))
+        self.data.invalidate()
+        return self.session()
+
+    @expose("refreshMetadata", kind="job")
+    def refresh_metadata(self, progress: Any = None, cancelled: Any = None) -> dict[str, int]:
+        """Download the active project's forms again after they changed in REDCap."""
+        counts = self.projects.refresh_metadata()
+        self.data.invalidate()
+        return counts
+
+    # ---------- settings: the app ----------
+    @expose("appInfo")
+    def app_info(self) -> dict[str, Any]:
+        return app_info.app_info(self.runtime)
+
+    @expose("checkUpdates", kind="job")
+    def check_updates(self, progress: Any = None, cancelled: Any = None) -> dict[str, Any]:
+        return app_info.check_updates(self.runtime.app_config)
+
+    @expose("installUpdate", kind="main")
+    def install_update(self) -> bool:
+        """Download and install the new version, then restart (the classic update window shows progress)."""
+        from PySide6.QtWidgets import QApplication
+
+        from gui.startup_update import run_startup_update_check_async
+
+        return run_startup_update_check_async(QApplication.instance(), self.runtime, manual=True)
+
+    @expose("openDataFolder", kind="main")
+    def open_data_folder(self) -> bool:
+        return self._open_local(app_info.app_info(self.runtime)["dataDir"])
+
+    @expose("openLogFile", kind="main")
+    def open_log_file(self) -> bool:
+        return self._open_local(str(app_info.log_file(self.runtime)))
+
+    @staticmethod
+    def _open_local(path: str) -> bool:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        if not Path(path).exists():
+            raise ServiceError(f"Bulunamadı: {path}", code="not_found")
+        return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
 
     # ---------- records ----------
     @expose()

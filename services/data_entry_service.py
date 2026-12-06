@@ -271,7 +271,7 @@ class DataEntryService:
                 continue
             return bundle
         raise ServiceError(
-            "Bu projenin form tanımları bu bilgisayarda yok. Ayarlar'dan projeyi yeniden bağlayın.",
+            "Bu projenin form tanımları bu bilgisayarda yok. Ayarlar > REDCap bağlantısı bölümünden “Form tanımlarını yenile”yi kullanın.",
             code="metadata_missing",
         )
 

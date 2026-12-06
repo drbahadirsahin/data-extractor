@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from gui.i18n import tr
-from release_profile import app_version, startup_updates_enabled
+from release_profile import app_version, startup_updates_enabled, update_settings
 from updater import (
     check_for_update,
     download_update,
@@ -72,8 +72,16 @@ def run_startup_update_check(app, runtime: Any) -> bool:
         progress.close()
 
 
-def run_startup_update_check_async(app, runtime: Any) -> bool:
-    if not startup_updates_enabled(runtime.app_config):
+def run_startup_update_check_async(app, runtime: Any, *, manual: bool = False) -> bool:
+    """Check, download and install an update in the background, then restart.
+
+    ``manual`` is the user's own request from Settings: it runs even when the check at
+    start-up is turned off.
+    """
+    if manual:
+        if not update_settings(runtime.app_config).get("enabled"):
+            return False
+    elif not startup_updates_enabled(runtime.app_config):
         return False
     if not is_frozen_app():
         return False

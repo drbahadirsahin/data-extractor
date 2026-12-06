@@ -153,6 +153,58 @@ def ensure_project_config(
     return config_path
 
 
+def refresh_project_metadata(config_path: str | Path, *, api_url: str, api_token: str) -> dict[str, int]:
+    """Download the project's form definitions again, after they changed in REDCap.
+
+    Replaces the data dictionary and the form, event and repeat lists. What the user set in
+    the project file (extra fields, overrides, AI settings, scan scope) stays. The new
+    dictionary is read once before it replaces the old one, so a failed download or an
+    unreadable answer leaves everything as it was.
+    """
+    config_path = Path(config_path).expanduser().resolve()
+    payload = load_json(config_path)
+    if not isinstance(payload, dict):
+        raise ValueError("The project file is not a JSON object.")
+    dictionary_name = str(payload.get("dictionary_path") or "").strip() or "dictionary.csv"
+    dictionary_path = Path(resolve_relative_to_config(config_path, dictionary_name))
+
+    client = RedcapClient(api_url=api_url, api_token=api_token)
+    metadata_csv = client.export_metadata_csv()
+    legend = default_redcap_api_dictionary_legend()
+    staged = dictionary_path.with_name(dictionary_path.name + ".new")
+    staged.write_text(metadata_csv, encoding="utf-8")
+    try:
+        config = load_project_config(str(config_path))
+        config.dictionary_path = str(staged)
+        config.dictionary_legend = dict(legend)
+        grouped = load_workspace_dictionary(config, extractable_only=False)
+    except Exception:
+        staged.unlink(missing_ok=True)
+        raise
+
+    exports = {
+        "form_labels": client.export_instruments,
+        "event_labels": client.export_event_labels,
+        "repeating_forms": client.export_repeating_forms,
+        "repeating_form_event_map": client.export_repeating_form_event_map,
+        "repeating_events": client.export_repeating_events,
+        "form_event_map": client.export_form_event_mapping,
+    }
+    for key, export in exports.items():
+        try:
+            value = export()
+        except Exception:  # noqa: BLE001 - a classic project has no events; keep what is there
+            continue
+        payload[key] = dict(value) if isinstance(value, dict) else list(value)
+    payload["dictionary_legend"] = dict(legend)
+
+    staged.replace(dictionary_path)
+    written = config_path.with_name(config_path.name + ".new")
+    written.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    written.replace(config_path)
+    return {"forms": len(grouped), "fields": sum(len(fields) for fields in grouped.values())}
+
+
 def ensure_project_defaults_in_config(
     config_path: Path,
     *,

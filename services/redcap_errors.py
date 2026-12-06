@@ -41,7 +41,7 @@ def explain_import_error(raw: Any) -> dict[str, str]:
         reason, message = (
             "fields",
             "Değiştirdiğiniz alanlardan bazıları REDCap projesinde artık yok; formlar sunucuda değişmiş olabilir. "
-            "Projeyi Ayarlar'dan yeniden bağlayıp form tanımlarını yenileyin.",
+            "Ayarlar > REDCap bağlantısı bölümünden “Form tanımlarını yenile”yi kullanın.",
         )
     elif "lock" in low:
         reason, message = ("locked", "Form REDCap'te kilitli. Kilit açılmadan değiştirilemez.")

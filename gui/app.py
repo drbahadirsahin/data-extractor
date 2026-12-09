@@ -23,9 +23,13 @@ def launch_gui(argv: list[str] | None = None) -> int:
     runtime = bootstrap_runtime()
     ui_mode = resolve_ui_mode(runtime.app_config, argv or sys.argv)
     if ui_mode == "web":
-        from webshell.launch import prepare_web_engine
+        try:
+            from webshell.launch import prepare_web_engine
 
-        prepare_web_engine(runtime.app_config)
+            prepare_web_engine(runtime.app_config)
+        except Exception as exc:  # noqa: BLE001 - without the web engine the classic window still works
+            log_exception("Web interface could not start; opening the classic window", exc)
+            ui_mode = "clinical"
     app = QApplication(argv or sys.argv)
     logging.info("Qt platform: %s", app.platformName())
     install_qt_translations(app, runtime.settings.ui.language, QLibraryInfo, QLocale, QTranslator)
@@ -74,25 +78,32 @@ def install_qt_translations(app, language: str, q_library_info, q_locale, q_tran
 
 
 def resolve_ui_mode(app_config: dict, argv: list[str] | None = None) -> str:
+    """Which window opens: the web interface by default; the classic window on request.
+
+    In order: a command-line switch (--classic-ui, --web-ui, --legacy-ui), the
+    LLM_EXTRACTOR_UI_MODE environment variable, then app_config's ui.mode.
+    """
     argv = argv or []
     if "--legacy-ui" in argv or "--dev-ui" in argv:
         return "legacy"
+    if "--classic-ui" in argv:
+        return "clinical"
     if "--web-ui" in argv:
         return "web"
     env_mode = os.getenv("LLM_EXTRACTOR_UI_MODE")
     if env_mode:
         return normalize_ui_mode(env_mode)
     configured = app_config.get("ui", {}).get("mode") if isinstance(app_config.get("ui"), dict) else None
-    return normalize_ui_mode(configured or "clinical")
+    return normalize_ui_mode(configured or "web")
 
 
 def normalize_ui_mode(value: str) -> str:
     normalized = str(value).strip().lower()
     if normalized in {"legacy", "dev", "developer", "advanced"}:
         return "legacy"
-    if normalized in {"web", "new"}:
-        return "web"
-    return "clinical"
+    if normalized in {"clinical", "classic"}:
+        return "clinical"
+    return "web"
 
 
 def show_main_window(window) -> None:

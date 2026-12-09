@@ -487,7 +487,9 @@ function AppSettings() {
         <button class="btn" onClick=${() => open(api.openDataFolder)}>${icon("folder")} Veri klasörünü aç</button>
         <button class="btn" onClick=${() => open(api.openLogFile)}>${icon("doc")} Günlük dosyasını aç</button>
         ${!desktop && html`<button class="btn ghost" onClick=${() => go("welcome")}>İlk kurulum ekranını göster</button>`}
-      </div></div></section>`;
+      </div></div></section>
+    <section class="panel"><header class="panel-h"><div><h2>Klasik arayüz</h2><p class="sub">Önceki sürümlerin penceresi geçiş döneminde açık kalıyor. Yeni arayüzde bulamadığınız bir şey olursa oradan yapabilirsiniz; ikisi de aynı verileri kullanır.</p></div>
+        <button class="btn" onClick=${() => open(api.openClassic)}>${icon("app")} Klasik arayüzü aç</button></header></section>`;
 }
 
 // ================= First run =================

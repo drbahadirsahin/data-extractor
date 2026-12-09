@@ -475,7 +475,7 @@ class WebApi:
     # ---------- transition ----------
     @expose("openClassic", kind="main")
     def open_classic(self) -> bool:
-        """Open the classic window for screens the new interface does not have yet."""
+        """Open the classic window (Settings > Application, while users move to the new interface)."""
         from PySide6.QtWidgets import QApplication
 
         from gui.clinical_main_window import ClinicalMainWindow

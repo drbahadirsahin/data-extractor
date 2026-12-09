@@ -54,7 +54,7 @@
     "set_dag_action": "set-api-user-dag"
   },
   "ui": {
-    "mode": "clinical"
+    "mode": "web"
   },
   "project_defaults": {
     "global": {

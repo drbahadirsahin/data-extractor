@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import zipfile
@@ -46,7 +47,9 @@ def main() -> int:
     artifact = find_pyinstaller_artifact(dist_dir, args.name)
     if artifact.is_dir():
         if artifact.suffix == ".app":
-            shutil.copytree(artifact, package_dir / artifact.name)
+            # Symlinks stay symlinks: Qt frameworks (QtWebEngine above all) find their helper
+            # process and resources through the framework layout, and copies would double the size.
+            shutil.copytree(artifact, package_dir / artifact.name, symlinks=True)
         else:
             copy_directory_contents(artifact, package_dir)
     else:
@@ -257,10 +260,10 @@ def find_pyinstaller_artifact(dist_dir: Path, name: str) -> Path:
 def copy_directory_contents(source: Path, destination: Path) -> None:
     for child in source.iterdir():
         target = destination / child.name
-        if child.is_dir():
-            shutil.copytree(child, target)
+        if child.is_dir() and not child.is_symlink():
+            shutil.copytree(child, target, symlinks=True)
         else:
-            shutil.copy2(child, target)
+            shutil.copy2(child, target, follow_symlinks=False)
 
 
 def copy_release_notes(package_dir: Path, platform_key: str) -> None:
@@ -271,9 +274,21 @@ def copy_release_notes(package_dir: Path, platform_key: str) -> None:
 
 
 def zip_directory(source_dir: Path, archive_path: Path) -> None:
+    """Zip the package; symlinks are stored as symlinks (unzip and Finder restore them)."""
     with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for path in source_dir.rglob("*"):
-            archive.write(path, path.relative_to(source_dir.parent))
+        for root, dirs, files in os.walk(source_dir, followlinks=False):
+            root_path = Path(root)
+            for name in sorted(dirs) + sorted(files):
+                path = root_path / name
+                arcname = path.relative_to(source_dir.parent).as_posix()
+                if path.is_symlink():
+                    info = zipfile.ZipInfo(arcname)
+                    info.create_system = 3  # Unix, so the mode below is read as a symlink
+                    info.external_attr = (stat.S_IFLNK | 0o755) << 16
+                    archive.writestr(info, os.readlink(path), compress_type=zipfile.ZIP_STORED)
+                else:
+                    archive.write(path, arcname)
+            dirs[:] = [name for name in dirs if not (root_path / name).is_symlink()]
 
 
 def sha256_file(path: Path) -> str:

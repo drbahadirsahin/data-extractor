@@ -83,8 +83,20 @@ class GuiAppTests(unittest.TestCase):
         self.assertIn("combo_chevron.svg", CLINICAL_STYLE)
         self.assertIn("subcontrol-position: center right", CLINICAL_STYLE)
 
-    def test_resolve_ui_mode_defaults_to_clinical(self):
-        self.assertEqual(resolve_ui_mode({}, ["app"]), "clinical")
+    def test_resolve_ui_mode_defaults_to_the_web_interface(self):
+        with patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("LLM_EXTRACTOR_UI_MODE", None)
+            self.assertEqual(resolve_ui_mode({}, ["app"]), "web")
+            self.assertEqual(resolve_ui_mode({"ui": {"mode": "unknown"}}, ["app"]), "web")
+
+    def test_the_classic_window_can_still_be_chosen(self):
+        with patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("LLM_EXTRACTOR_UI_MODE", None)
+            self.assertEqual(resolve_ui_mode({"ui": {"mode": "clinical"}}, ["app"]), "clinical")
+            self.assertEqual(resolve_ui_mode({"ui": {"mode": "classic"}}, ["app"]), "clinical")
+            self.assertEqual(resolve_ui_mode({"ui": {"mode": "web"}}, ["app", "--classic-ui"]), "clinical")
+        with patch.dict("os.environ", {"LLM_EXTRACTOR_UI_MODE": "classic"}, clear=False):
+            self.assertEqual(resolve_ui_mode({"ui": {"mode": "web"}}, ["app"]), "clinical")
 
     def test_resolve_ui_mode_supports_legacy_override(self):
         self.assertEqual(resolve_ui_mode({"ui": {"mode": "clinical"}}, ["app", "--legacy-ui"]), "legacy")

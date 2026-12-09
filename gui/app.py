@@ -86,12 +86,12 @@ def run_self_test(argv: list[str]) -> int:
     output = self_test.result_path(argv)
     home = self_test.use_throwaway_home()
     try:
-        return _run_self_test(argv, output)
+        return _run_self_test(argv, output, home)
     finally:
         self_test.keep_log_and_clean_up(home, output)
 
 
-def _run_self_test(argv: list[str], output) -> int:
+def _run_self_test(argv: list[str], output, home) -> int:
     from PySide6.QtWidgets import QApplication
 
     from webshell import self_test
@@ -100,13 +100,14 @@ def _run_self_test(argv: list[str], output) -> int:
     logging.info("Launching LLM Extractor self-test")
     runtime = bootstrap_runtime()
     version = app_version(runtime.app_config)
+    checks = self_test.run_checks(home)
     try:
         from webshell.launch import prepare_web_engine
 
         prepare_web_engine(runtime.app_config)
     except Exception as exc:  # noqa: BLE001 - reported as the verdict
         log_exception("Self-test: web engine could not be prepared", exc)
-        return self_test.report_failure(output, version, "engine", f"{type(exc).__name__}: {exc}")
+        return self_test.report_failure(output, version, "engine", f"{type(exc).__name__}: {exc}", checks)
     app = QApplication(argv)
     app.setApplicationName("LLM Extractor")
     app.setApplicationVersion(version)
@@ -116,9 +117,9 @@ def _run_self_test(argv: list[str], output) -> int:
         window = create_web_window(runtime)
     except Exception as exc:  # noqa: BLE001 - reported as the verdict
         log_exception("Self-test: web window could not be created", exc)
-        return self_test.report_failure(output, version, "window", f"{type(exc).__name__}: {exc}")
+        return self_test.report_failure(output, version, "window", f"{type(exc).__name__}: {exc}", checks)
     set_main_window(app, window)
-    app._llm_extractor_self_test = self_test.attach(app, window, output, version)
+    app._llm_extractor_self_test = self_test.attach(app, window, output, version, checks)
     window.show()
     return app.exec()
 

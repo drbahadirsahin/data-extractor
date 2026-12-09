@@ -6,8 +6,10 @@ a page that does not load) fails the build instead of reaching users.
 
 It runs on an empty, throwaway data folder: no project, no REDCap, no AI, no update check.
 Passing means: the page loaded, its scripts reached Python over the bridge, and the app drew
-its first real screen (for an empty folder, first-run setup) in place of the loading text.
-A screenshot is saved next to the result for people.
+its first real screen (for an empty folder, first-run setup) in place of the loading text;
+and every feature check in ``webshell.package_checks`` (T.C. crypto, HTTPS certificates,
+Excel, documents, the record store...) did its work. A screenshot is saved next to the
+result for people.
 """
 
 from __future__ import annotations
@@ -90,8 +92,10 @@ class SelfTest:
         save_screenshot: Callable[[Path], bool],
         finish: Callable[[int], None],
         clock: Callable[[], float] = time.monotonic,
+        checks: dict[str, str] | None = None,
     ) -> None:
         self.output = output
+        self.checks = checks
         self.version = version
         self._schedule = schedule
         self._probe_page = probe_page
@@ -148,6 +152,11 @@ class SelfTest:
         if self.done:
             return
         self.done = True
+        failed = failed_checks(self.checks)
+        if verdict["ok"] and failed:
+            exit_code = EXIT_FAILED
+            reason = "; ".join(f"{name}: {outcome}" for name, outcome in failed.items())
+            verdict = {**verdict, "ok": False, "stage": "features", "reason": reason[:1500]}
         screenshot = self.output.with_suffix(".png")
         try:
             saved = self._save_screenshot(screenshot)
@@ -160,6 +169,7 @@ class SelfTest:
             "platform": f"{sys.platform} {platform.machine()}",
             "seconds": round(self._clock() - self._started, 2),
             "screenshot": str(screenshot) if saved else None,
+            "checks": self.checks,
         }
         try:
             self.output.parent.mkdir(parents=True, exist_ok=True)
@@ -170,7 +180,20 @@ class SelfTest:
         self._finish(exit_code)
 
 
-def report_failure(output: Path, version: str, stage: str, reason: str) -> int:
+def failed_checks(checks: dict[str, str] | None) -> dict[str, str]:
+    from webshell.package_checks import PASSED
+
+    return {name: outcome for name, outcome in (checks or {}).items() if outcome != PASSED}
+
+
+def run_checks(home: Path) -> dict[str, str]:
+    """The feature checks, in a scratch folder inside the throwaway data folder."""
+    from webshell.package_checks import run_all
+
+    return run_all(home / "özellik sınamaları")
+
+
+def report_failure(output: Path, version: str, stage: str, reason: str, checks: dict[str, str] | None = None) -> int:
     """For failures before there is a window to follow; returns the exit code."""
     test = SelfTest(
         output,
@@ -179,12 +202,13 @@ def report_failure(output: Path, version: str, stage: str, reason: str) -> int:
         probe_page=lambda callback: None,
         save_screenshot=lambda path: False,
         finish=lambda exit_code: None,
+        checks=checks,
     )
     test.fail(stage, reason)
     return EXIT_FAILED
 
 
-def attach(app: Any, window: Any, output: Path, version: str) -> SelfTest:
+def attach(app: Any, window: Any, output: Path, version: str, checks: dict[str, str] | None = None) -> SelfTest:
     """Wire a :class:`SelfTest` to the web window (``webshell.window.WebMainWindow``)."""
     from PySide6.QtCore import QTimer
 
@@ -202,6 +226,7 @@ def attach(app: Any, window: Any, output: Path, version: str) -> SelfTest:
         probe_page=lambda callback: window.page.runJavaScript(PROBE_SCRIPT, 0, callback),
         save_screenshot=lambda path: bool(window.grab().save(str(path))),
         finish=finish,
+        checks=checks,
     )
     window.page_ready.connect(test.page_ready)
     window.page_failed.connect(test.page_failed)

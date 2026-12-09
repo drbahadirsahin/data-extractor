@@ -4,6 +4,7 @@ import { api } from "../api.js";
 import { S, set, useStore, go, toast, bump, openModal, closeModal } from "../store.js";
 import { useLoad, hasVal, sameVal, displayValue, confirmBox, Combo, DateInput, DateTimeInput, FileList, editRules, ruleSummary, errorText, dagNameOf, Modal, tcValid } from "../ui.js";
 import { stateBadge, openRecord, refreshSession, sendReport } from "./records.js";
+import { CompareView } from "./compare.js";
 
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const COMPLETION = { 0: "Tamamlanmadı", 1: "Doğrulanmadı", 2: "Tamamlandı" };
@@ -140,6 +141,10 @@ export function RecordView() {
   useEffect(() => {
     if (id && key && s.view === "form" && (!s.form || s.form.key !== key || s.form.record !== id)) loadForm(id, key);
   }, [id, key, s.view, !s.form]);
+  // The comparison is only for a record in conflict; once settled the form comes back.
+  useEffect(() => {
+    if (tree && s.view === "compare" && tree.state !== "conflict") set({ view: "form" });
+  }, [tree, s.view]);
 
   if (!id) {
     return html`<div class="page"><div class="empty">${icon("records")}<strong>Kayıt seçilmedi</strong>
@@ -155,9 +160,15 @@ export function RecordView() {
   return html`<div class="record">
     <${RecordHead} tree=${tree} />
     <${Rail} tree=${tree} current=${key} view=${s.view} />
-    ${s.view === "overview" ? html`<${Overview} tree=${tree} />` : html`<${FormSheet} tree=${tree} />`}
+    ${s.view === "overview" ? html`<${Overview} tree=${tree} />`
+      : s.view === "compare" && tree.state === "conflict" ? html`<${CompareView} tree=${tree} />`
+      : html`<${FormSheet} tree=${tree} />`}
     ${s.drawer && s.view === "form" && s.form && !s.form.loading && !s.form.error && html`<${AIDrawer} />`}
   </div>`;
+}
+
+async function showCompare() {
+  if (await leaveFormGuard()) set({ view: "compare", drawer: false });
 }
 
 function RecordHead({ tree }) {
@@ -482,7 +493,7 @@ function FormSheet({ tree }) {
       <div style="max-width:1000px;margin:0 auto">
         <${RecordNotices} tree=${tree} />
         ${tree.state === "conflict" && html`<div class="notice danger">${icon("alert")}<div class="txt"><strong>Bu kayıt sunucuda başka biri tarafından da değiştirildi.</strong>
-          <span> Göndermeden önce farklı olan değerleri karşılaştırın.</span></div><button class="btn sm" onClick=${() => toast("Karşılaştırma ekranı henüz yeni arayüze taşınmadı.")}>Farkları göster</button></div>`}
+          <span> Göndermeden önce farklı olan değerleri karşılaştırın.</span></div><button class="btn sm" onClick=${() => showCompare()}>Farkları göster</button></div>`}
         ${suggCount > 0 && html`<div class="notice mark">${icon("sparkle")}
           <div class="txt"><strong>Yapay zekâ ${suggCount} alan için öneri buldu.</strong> Sarı işaretli alanları kontrol edip kabul edin ya da reddedin.</div>
           <button class="btn sm" onClick=${() => set({ sugg: { ...S.sugg, [f.key]: {} } })}>Tümünü reddet</button>

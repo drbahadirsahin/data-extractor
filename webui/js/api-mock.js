@@ -331,6 +331,25 @@ export const mockApi = {
     return { outcome: linked ? "replaced" : "attached", record: id };
   },
 
+  async conflict(id) {
+    await wait(700);
+    const rec = D.RECORDS.find((r) => r.id === id);
+    if (!rec || !rec.conflictReview) aiFail("Bu kayıt REDCap'te bulunamadı ya da artık size açık değil.", "record_not_on_server");
+    return { record: id, fetchedAt: new Date().toISOString(), ...clone(rec.conflictReview) };
+  },
+
+  async resolveConflict(id, keepServer, keepLocal) {
+    await wait(300);
+    const rec = D.RECORDS.find((r) => r.id === id);
+    const review = rec.conflictReview;
+    const both = review.both.map((d) => d.key);
+    const chosen = new Set([...(keepServer || []), ...(keepLocal || [])]);
+    if (both.some((k) => !chosen.has(k))) aiFail("Her alan için seçim yapın.", "conflict_choice_missing");
+    const kept = review.mine.length + (keepLocal || []).length;
+    Object.assign(rec, { conflictReview: null, pending: kept, state: kept ? "pending" : "synced" });
+    return { kept, fromServer: review.server.length + (keepServer || []).length };
+  },
+
   async resolveMerge(id, keepServer) {
     await wait(200);
     const rec = D.RECORDS.find((r) => r.id === id);

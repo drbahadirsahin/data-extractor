@@ -597,6 +597,120 @@ class DataEntryStore:
                 )
         return len(changes)
 
+    def record_remote_updated_at(self, project_id: str, record: str) -> str | None:
+        """When REDCap last changed the record, as of this computer's last sync of it."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT remote_updated_at FROM record_sync_state WHERE project_id = ? AND record = ?",
+                (str(project_id), str(record)),
+            ).fetchone()
+        return str(row["remote_updated_at"]) if row is not None and row["remote_updated_at"] else None
+
+    def resolve_conflict(
+        self,
+        project_id: str,
+        record: str,
+        server_values: Iterable[RedcapDataValue],
+        *,
+        remote_updated_at: str | None,
+        drop: Iterable[tuple[str, str, str, str]],
+    ) -> dict[str, int]:
+        """Settle a record changed both here and in REDCap, in one transaction.
+
+        The queued edits of the values in ``drop`` (event, field, repeat instrument, instance)
+        are given up. REDCap's current values become the synced values, the remaining edits are
+        put back on top of them (undoing one now returns to REDCap's value), and the record is
+        no longer in conflict: its REDCap time is the one the user compared with.
+        """
+        project_id, record = str(project_id), str(record)
+        dropped_keys = {tuple(str(part) for part in key) for key in drop}
+        now = utc_now()
+        where = "project_id = ? AND event_id = ? AND record = ? AND field_name = ? AND repeat_instrument = ? AND instance = ?"
+        with self.connect() as db:
+            changes = db.execute(
+                """
+                SELECT id, event_id, field_name, repeat_instrument, instance, old_value, new_value FROM pending_changes
+                WHERE project_id = ? AND record = ? AND status = 'queued' ORDER BY created_at, id
+                """,
+                (project_id, record),
+            ).fetchall()
+            kept: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+            first_dropped: dict[tuple[str, str, str, str], Any] = {}
+            for change in changes:
+                key = (change["event_id"], change["field_name"], change["repeat_instrument"], change["instance"])
+                if key in dropped_keys:
+                    first_dropped.setdefault(key, change["old_value"])
+                    db.execute("UPDATE pending_changes SET status = 'discarded' WHERE id = ?", (change["id"],))
+                else:
+                    entry = kept.setdefault(key, {"first": change["id"]})
+                    entry["value"] = change["new_value"]
+            # A given-up edit leaves the value as it was synced; REDCap's value comes next.
+            for key, old_value in first_dropped.items():
+                params = (project_id, key[0], record, *key[1:])
+                if old_value is None:
+                    db.execute(f"DELETE FROM redcap_data_values WHERE {where}", params)
+                else:
+                    db.execute(f"UPDATE redcap_data_values SET value = ?, dirty = 0, source = 'remote' WHERE {where}", (old_value, *params))
+            server: dict[tuple[str, str, str, str], str] = {}
+            dag = None
+            for value in server_values:
+                key = (normalize_key_part(value.event_id), str(value.field_name), normalize_key_part(value.repeat_instrument), normalize_key_part(value.instance))
+                server[key] = str(value.value)
+                dag = dag or value.dag_unique_name
+                db.execute(
+                    """
+                    INSERT INTO redcap_data_values(
+                        project_id, event_id, record, field_name, value, repeat_instrument, instance,
+                        dag_unique_name, remote_updated_at, local_updated_at, source, dirty
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'remote', 0)
+                    ON CONFLICT(project_id, event_id, record, field_name, repeat_instrument, instance)
+                    DO UPDATE SET
+                        value = excluded.value,
+                        dag_unique_name = COALESCE(excluded.dag_unique_name, dag_unique_name),
+                        remote_updated_at = excluded.remote_updated_at,
+                        local_updated_at = excluded.local_updated_at,
+                        source = 'remote',
+                        dirty = 0
+                    """,
+                    (project_id, key[0], record, key[1], str(value.value), key[2], key[3], value.dag_unique_name, remote_updated_at, now),
+                )
+            for key, entry in kept.items():
+                db.execute(
+                    """
+                    INSERT INTO redcap_data_values(
+                        project_id, event_id, record, field_name, value, repeat_instrument, instance,
+                        dag_unique_name, remote_updated_at, local_updated_at, source, dirty
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', 1)
+                    ON CONFLICT(project_id, event_id, record, field_name, repeat_instrument, instance)
+                    DO UPDATE SET value = excluded.value, local_updated_at = excluded.local_updated_at, source = 'local', dirty = 1
+                    """,
+                    (project_id, key[0], record, key[1], str(entry["value"]), key[2], key[3], dag, remote_updated_at, now),
+                )
+                db.execute(
+                    "UPDATE pending_changes SET old_value = ? WHERE id = ?",
+                    (server.get(key), entry["first"]),
+                )
+            ids = [change["id"] for change in changes if (change["event_id"], change["field_name"], change["repeat_instrument"], change["instance"]) in kept]
+            if ids:
+                db.execute(
+                    f"UPDATE pending_changes SET base_remote_updated_at = ? WHERE id IN ({','.join('?' for _ in ids)})",
+                    (remote_updated_at, *ids),
+                )
+            self._upsert_record_sync_state(
+                db,
+                project_id=project_id,
+                record=record,
+                dag_unique_name=dag,
+                remote_updated_at=remote_updated_at,
+                local_updated_at=now,
+                last_synced_at=now,
+                dirty=bool(kept),
+                conflict=False,
+            )
+        return {"kept": len(kept), "dropped": len(first_dropped), "server": len(server)}
+
     def upsert_remote_values(self, values: Iterable[RedcapDataValue]) -> None:
         synced_at = utc_now()
         with self.connect() as db:

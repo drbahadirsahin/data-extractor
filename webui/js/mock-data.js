@@ -217,6 +217,26 @@ Object.assign(RECORDS.find((r) => r.id === "17-8"), {
   },
 });
 
+// A record changed in REDCap while edits made here waited: what the comparison shows.
+Object.assign(RECORDS.find((r) => r.id === "17-11"), {
+  conflictReview: {
+    both: [
+      { key: "basvuru|hasta_kilo||", form: "hasta_bilgileri", formLabel: "Hasta bilgileri", event: "basvuru", eventLabel: "Başvuru ve tanı", instance: "", label: "Kilo", baseText: "82", serverText: "84", localText: "81", order: [0, 0, 0, 14] },
+      { key: "basvuru|hasta_medeni_durum||", form: "hasta_bilgileri", formLabel: "Hasta bilgileri", event: "basvuru", eventLabel: "Başvuru ve tanı", instance: "", label: "Medeni durum", baseText: "", serverText: "Evli", localText: "Dul", order: [0, 0, 0, 10] },
+      { key: "izlem|onk_psa||2", form: "onkolojik_izlem", formLabel: "Onkolojik izlem", event: "izlem", eventLabel: "İzlem", instance: "2", instrument: "", label: "PSA", baseText: "0,04", serverText: "0,4", localText: "0,04", order: [2, 6, 2, 3] },
+    ],
+    mine: [
+      { key: "basvuru|hasta_meslek||", form: "hasta_bilgileri", formLabel: "Hasta bilgileri", event: "basvuru", eventLabel: "Başvuru ve tanı", instance: "", label: "Meslek", baseText: "", serverText: "", localText: "Emekli öğretmen", order: [0, 0, 0, 11] },
+      { key: "basvuru|hasta_boy||", form: "hasta_bilgileri", formLabel: "Hasta bilgileri", event: "basvuru", eventLabel: "Başvuru ve tanı", instance: "", label: "Boy", baseText: "174", serverText: "174", localText: "175", order: [0, 0, 0, 13] },
+    ],
+    server: [
+      { key: "tedavi|tedavi_tarihi||", form: "tedavi", formLabel: "Tedavi", event: "tedavi", eventLabel: "Birincil tedavi", instance: "", label: "Tedavi tarihi", baseText: "", serverText: "30.11.2026", localText: null, order: [1, 6, 0, 2] },
+      { key: "tedavi|tedavi_complete||", form: "tedavi", formLabel: "Tedavi", event: "tedavi", eventLabel: "Birincil tedavi", instance: "", label: "Form durumu", baseText: "Tamamlanmadı", serverText: "Tamamlandı", localText: null, order: [1, 6, 0, 99] },
+    ],
+    same: 1,
+  },
+});
+
 // A record opened offline, waiting for the identity server.
 Object.assign(RECORDS.find((r) => r.id === "G-4F7A2C"), { provisional: true });
 

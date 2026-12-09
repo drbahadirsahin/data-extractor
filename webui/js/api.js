@@ -22,6 +22,8 @@ const desktopApi = {
   addRepeat: (id, kind, event, form) => call("addRepeat", id, kind, event || "", form || ""),
   discardChanges: (id) => call("discardChanges", id),
   resolveMerge: (id, keepServer) => call("resolveMerge", id, keepServer || []),
+  conflict: (id) => call("conflict", id),
+  resolveConflict: (id, keepServer, keepLocal) => call("resolveConflict", id, keepServer || [], keepLocal || []),
 
   // Long jobs: Python adds its own progress/cancel arguments, so send only ours.
   send: (ids) => call("send", ids && ids.length ? ids : null),

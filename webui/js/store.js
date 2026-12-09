@@ -9,7 +9,7 @@ export const S = {
   recordId: null,
   records: [], // the record list as last shown, for next/previous and labels
   key: null, // the open form instance (context key from the record map)
-  view: "form", // "form" | "overview"
+  view: "form", // "form" | "overview" | "compare"
   form: null, // loaded form: { key, record, sections, saved, values, ev: { visible, calc, status, ... } }
   showMissing: false,
   drawer: false,

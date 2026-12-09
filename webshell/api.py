@@ -255,6 +255,18 @@ class WebApi:
         """Bind an existing record to its patient's T.C. kimlik no."""
         return self.data.link_identity(str(record_id), str(tc_identity_no or ""), replace=bool(replace))
 
+    @expose("conflict", kind="job")
+    def conflict(self, record_id: str, progress: Any = None, cancelled: Any = None) -> dict[str, Any]:
+        """A record changed both here and in REDCap: both sides, for the user to choose."""
+        with user_error("REDCap'teki güncel değerler alınamadı", "conflict_failed"):
+            return self.data.conflict_review(str(record_id))
+
+    @expose("resolveConflict")
+    def resolve_conflict(self, record_id: str, keep_server: list[str] | None = None, keep_local: list[str] | None = None) -> dict[str, int]:
+        result = self.data.resolve_conflict(str(record_id), [str(k) for k in keep_server or []], [str(k) for k in keep_local or []])
+        self._push("pending", self.data.pending_total()["changes"])
+        return result
+
     @expose("resolveMerge")
     def resolve_merge(self, record_id: str, keep_server: list[str] | None = None) -> dict[str, Any]:
         """Finish reviewing a record that took over a provisional record's values."""

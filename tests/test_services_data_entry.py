@@ -7,8 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from data_entry_store import DataEntryStore, RedcapDataValue
-from data_entry_sync_client import RecordDataResponse
+from data_entry_store import DataEntryStore, RedcapDataValue, RemoteRecordManifest
+from data_entry_sync_client import RecordDataResponse, SyncManifestResponse
 from services.data_entry import data_entry_store_path
 from services.data_entry_service import DataEntryService, evaluate_fields
 from redcap_client import RedcapAPIError, user_context_from_external_module_payload
@@ -487,6 +487,95 @@ class FormDefinitionChangeTests(ServiceFixture):
         self.assertIn("Tanı tarihi (0232-03-12)", result["failed"][0]["message"])
         self.service.save_form("1", self.form_key("1", "hasta"), {"tani_tarihi": "2025-03-12"})
         self.assertEqual(self.service.send()["failed"], [])
+
+
+class ConflictSource(FakeRecordSource):
+    """REDCap after someone else changed record 1: its values now and its change time."""
+
+    stamp = "2026-12-09T12:00:00Z"
+
+    def get_sync_manifest(self, *, since=None):
+        records = [RemoteRecordManifest(project_id=PROJECT_ID, record=record, remote_updated_at=self.stamp) for record in self.values]
+        return SyncManifestResponse(project_id=PROJECT_ID, dag_unique_name=None, identity_hash_updated_at=None, records=records, raw={})
+
+
+class ConflictTests(ServiceFixture):
+    """A record changed in REDCap while edits made here waited to be sent."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.service.sync_client_factory = ConflictSource
+        key = self.form_key("1", "hasta")
+        self.service.save_form("1", key, {"kilo": "72", "boy": "180", "tani_tarihi": "2025-03-14"})
+        self.store.mark_record_conflicts(project_id=PROJECT_ID, records=["1"])
+        FakeRecordSource.values = {
+            "1": [
+                remote("1", "record_id", "1"),
+                remote("1", "hasta_ad", "AB"),
+                remote("1", "kilo", "75"),  # changed in REDCap too, differently
+                remote("1", "boy", ""),
+                remote("1", "sigara", "0"),  # changed in REDCap only
+                remote("1", "tani_tarihi", "2025-03-14"),  # entered in both places alike
+            ]
+        }
+
+    def keys(self, review: dict, kind: str) -> dict[str, tuple]:
+        return {item["label"]: (item["baseText"], item["serverText"], item["localText"]) for item in review[kind]}
+
+    def test_the_comparison_sorts_the_values(self) -> None:
+        self.assertEqual(self.service.record_tree("1")["state"], "conflict")
+        review = self.service.conflict_review("1")
+        self.assertEqual(self.keys(review, "both"), {"Kilo": ("70", "75", "72")})
+        self.assertEqual(self.keys(review, "mine"), {"Boy": ("", "", "180")})
+        self.assertEqual(self.keys(review, "server"), {"Sigara": ("Evet", "Hayır", None)})
+        self.assertEqual(review["same"], 1)
+        self.assertEqual(review["both"][0]["formLabel"], "Hasta bilgileri")
+
+    def test_taking_redcaps_value_keeps_the_other_edits(self) -> None:
+        review = self.service.conflict_review("1")
+        result = self.service.resolve_conflict("1", [review["both"][0]["key"]], [])
+        self.assertEqual(result, {"kept": 1, "fromServer": 2})
+        pending = {(item["field_name"], item["new_value"], item["old_value"]) for item in self.store.pending_changes(PROJECT_ID)}
+        self.assertEqual(pending, {("boy", "180", "")})
+        values = self.service.form("1", self.form_key("1", "hasta"))["values"]
+        self.assertEqual((values["kilo"], values["boy"], values["sigara"], values["tani_tarihi"]), ("75", "180", "0", "2025-03-14"))
+        self.assertEqual(self.service.record_tree("1")["state"], "pending")
+        # The next sync sees REDCap's time as already known: no conflict again.
+        self.assertEqual(self.store.record_remote_updated_at(PROJECT_ID, "1"), ConflictSource.stamp)
+        delta = self.store.compare_remote_manifest([RemoteRecordManifest(project_id=PROJECT_ID, record="1", remote_updated_at=ConflictSource.stamp)])
+        self.assertEqual((delta.conflicts, delta.unchanged), ([], ["1"]))
+        self.service.send()
+        self.assertEqual([row for call in FakeRedcapClient.calls for row in call], [{"record_id": "1", "boy": "180"}])
+
+    def test_keeping_my_value_sends_it_over_redcaps(self) -> None:
+        review = self.service.conflict_review("1")
+        self.service.resolve_conflict("1", [], [review["both"][0]["key"]])
+        pending = {(item["field_name"], item["new_value"], item["old_value"]) for item in self.store.pending_changes(PROJECT_ID)}
+        self.assertEqual(pending, {("kilo", "72", "75"), ("boy", "180", "")})
+        self.service.discard_changes("1")
+        values = self.service.form("1", self.form_key("1", "hasta"))["values"]
+        self.assertEqual((values["kilo"], values["boy"]), ("75", ""), "undoing now returns to REDCap's values")
+
+    def test_choices_must_cover_every_disputed_value(self) -> None:
+        with self.assertRaises(ServiceError) as caught:
+            self.service.resolve_conflict("1", [], [])
+        self.assertEqual(caught.exception.code, "no_conflict_review")
+        self.service.conflict_review("1")
+        with self.assertRaises(ServiceError) as caught:
+            self.service.resolve_conflict("1", [], [])
+        self.assertEqual(caught.exception.code, "conflict_choice_missing")
+        self.assertEqual(self.service.record_tree("1")["state"], "conflict")
+
+    def test_dates_are_shown_day_first(self) -> None:
+        FakeRecordSource.values["1"][-1] = remote("1", "tani_tarihi", "2025-03-15")
+        review = self.service.conflict_review("1")
+        self.assertEqual(self.keys(review, "both")["Tanı tarihi"], ("", "15.03.2025", "14.03.2025"))
+
+    def test_a_record_gone_from_redcap_is_said_so(self) -> None:
+        FakeRecordSource.values = {}
+        with self.assertRaises(ServiceError) as caught:
+            self.service.conflict_review("1")
+        self.assertEqual(caught.exception.code, "record_not_on_server")
 
 
 class FakeDagClient:

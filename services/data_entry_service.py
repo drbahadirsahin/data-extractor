@@ -11,6 +11,7 @@ interface never has to understand REDCap's event/repeat rules.
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 import threading
 from datetime import datetime
@@ -69,7 +70,8 @@ from services.identity import (
 )
 from services.identity import service_error as identity_service_error
 from services.identity_bulk import BulkIdentityLink, describe_sheet, page_report, read_sheet, report_csv, sheet_rows
-from services.projects import NO_DAG_ID, ProjectService, dag_option_id, dag_option_identifiers, dag_option_name, dag_options
+from services.conflicts import compare_with_server, key_text
+from services.projects import NO_DAG_ID, ProjectService, connection_error, dag_option_id, dag_option_identifiers, dag_option_name, dag_options
 from services.redcap_branching import evaluate_branching_logic
 from services.redcap_errors import explain_import_error
 from workspace_flow import WorkspaceBundle, ensure_server_metadata_in_config, load_workspace_bundle
@@ -241,6 +243,8 @@ class DataEntryService:
         self._models: dict[str, FormRenderModel] = {}
         self._record_dags: dict[str, str | None] = {}
         self._bulk_report: dict[str, Any] | None = None
+        # REDCap's values of a record in conflict, as fetched for the comparison the user sees.
+        self._conflict_snapshots: dict[str, dict[str, Any]] = {}
 
     # ---------- project metadata ----------
     def invalidate(self) -> None:
@@ -1043,6 +1047,151 @@ class DataEntryService:
             self._models.pop(record_id, None)
         return {"keptServer": undone}
 
+    # ---------- records changed here and in REDCap ----------
+    def conflict_review(self, record_id: str) -> dict[str, Any]:
+        """Compare a record's unsent edits with its values in REDCap now, fetched for this.
+
+        The sync leaves a record alone when it changed in REDCap while edits made here wait to
+        be sent; this is where the user sees both sides and chooses.
+        """
+        project = self.projects.require_current()
+        record_id = str(record_id)
+        bundle = self.bundle()
+        values, remote_updated_at = self._fetch_server_record(project, record_id)
+        fetched_at = datetime.now().astimezone().isoformat(timespec="minutes")
+        self._conflict_snapshots[record_id] = {"values": values, "remote_updated_at": remote_updated_at, "at": fetched_at}
+        sorted_values = self._compare_with_server(project, record_id, values)
+        describe = self._conflict_item_describer(bundle)
+        return {
+            "record": record_id,
+            "fetchedAt": fetched_at,
+            "both": [describe(item) for item in sorted_values["both"]],
+            "mine": [describe(item) for item in sorted_values["mine"]],
+            "server": [describe(item) for item in sorted_values["server"]],
+            "same": len(sorted_values["same"]),
+        }
+
+    def resolve_conflict(self, record_id: str, keep_server: list[str], keep_local: list[str]) -> dict[str, int]:
+        """Apply the user's choices: REDCap's values come in, the chosen edits stay to be sent."""
+        project = self.projects.require_current()
+        record_id = str(record_id)
+        snapshot = self._conflict_snapshots.get(record_id)
+        if not snapshot:
+            raise ServiceError("Karşılaştırma bilgisi artık yok; “Farkları göster”e yeniden basın.", code="no_conflict_review")
+        sorted_values = self._compare_with_server(project, record_id, snapshot["values"])
+        both = {key_text(item["key"]): item["key"] for item in sorted_values["both"]}
+        take_server = {str(key) for key in keep_server or []} & set(both)
+        take_local = {str(key) for key in keep_local or []} & set(both)
+        if set(both) - take_server - take_local:
+            raise ServiceError(
+                "Bu kayıt karşılaştırmayı açtığınızdan beri değişti; karşılaştırmayı yeniden açıp her alan için seçim yapın.",
+                code="conflict_choice_missing",
+            )
+        drop = [both[key] for key in take_server] + [item["key"] for item in sorted_values["same"]]
+        result = self.store.resolve_conflict(
+            project.project_id, record_id, snapshot["values"], remote_updated_at=snapshot["remote_updated_at"], drop=drop
+        )
+        self._conflict_snapshots.pop(record_id, None)
+        with self._lock:
+            self._models.pop(record_id, None)
+        return {"kept": result["kept"], "fromServer": len(sorted_values["server"]) + len(take_server)}
+
+    def _compare_with_server(self, project: Any, record_id: str, values: list[Any]) -> dict[str, list[dict[str, Any]]]:
+        pending = [item for item in self.store.pending_changes(project.project_id) if str(item.get("record")) == record_id]
+        return compare_with_server(pending, self.store.redcap_data_rows(project.project_id, record_id), values)
+
+    def _fetch_server_record(self, project: Any, record_id: str) -> tuple[list[Any], str | None]:
+        """The record's values in REDCap now, and REDCap's time of its last change."""
+        token = self.projects.token(project)
+        config = load_data_entry_sync_config(self.runtime.app_config, api_url=project.api_url)
+        record_dag = self._record_dags.get(record_id)
+        if record_dag is None:
+            found = self.browser.list_records(project.project_id, records={record_id}, limit=1)
+            record_dag = found[0].dag_unique_name if found else None
+        dag_id = self._dag_of_record(project, record_dag)
+        original_dag = self.projects.active_dag_id(project)
+        try:
+            if dag_id is not None:
+                self.projects.switch_dag(dag_id)
+            client = self.sync_client_factory(config, token)
+            values = [value for value in client.get_record_data(records=[record_id]).values if str(value.record) == record_id]
+            remote_updated_at = None
+            synced_at = self.store.record_remote_updated_at(project.project_id, record_id)
+            for since in dict.fromkeys([synced_at, None]):
+                manifest = client.get_sync_manifest(since=since)
+                remote_updated_at = next(
+                    (item.remote_updated_at for item in manifest.records if str(item.record) == record_id and item.remote_updated_at), None
+                )
+                if remote_updated_at:
+                    break
+        except ServiceError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Fetching a record in conflict failed: %s", type(exc).__name__)
+            raise connection_error(exc, "REDCap'teki güncel değerler alınamadı", "conflict_fetch_failed") from exc
+        finally:
+            if dag_id is not None:
+                self._return_to_dag(original_dag)
+        if not values:
+            raise ServiceError(
+                "Bu kayıt REDCap'te bulunamadı ya da artık size açık değil. Kaydın REDCap'teki durumunu kontrol edin; "
+                "bu bilgisayardaki değişiklikleri geri alabilirsiniz.",
+                code="record_not_on_server",
+            )
+        if not remote_updated_at:
+            logging.warning("REDCap gave no change time for a record in conflict")
+        return values, remote_updated_at
+
+    def _conflict_item_describer(self, bundle: WorkspaceBundle) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        """Turns a compared value into what the comparison screen shows (labels, choice texts)."""
+        config = bundle.config
+        form_order = {name: index for index, name in enumerate(bundle.grouped_fields)}
+        event_order = {name: index for index, name in enumerate(config.event_labels or {})}
+        specs: dict[str, Any] = {}
+        field_order: dict[str, int] = {}
+        for fields in bundle.grouped_fields.values():
+            for field in fields:
+                specs[field.field_name] = field
+                field_order[field.field_name] = len(field_order)
+        form_labels = config.form_labels or {}
+        event_labels = config.event_labels or {}
+
+        def describe(item: dict[str, Any]) -> dict[str, Any]:
+            event_id, field_name, instrument, instance = item["key"]
+            base_name = field_name.partition("___")[0]
+            spec = specs.get(base_name)
+            if spec is not None:
+                form = str(spec.form_name)
+                label, *texts = describe_values(specs, field_name, item["base"], item["server"], item["local"])
+            elif field_name.endswith("_complete") and field_name[: -len("_complete")] in form_order:
+                form = field_name[: -len("_complete")]
+                label = "Form durumu"
+                texts = [FORM_STATUS_TEXT.get(str(value or ""), str(value or "")) for value in (item["base"], item["server"], item["local"])]
+            else:
+                form, label = "", field_name
+                texts = [str(value or "") for value in (item["base"], item["server"], item["local"])]
+            return {
+                "key": key_text(item["key"]),
+                "form": form,
+                "formLabel": form_labels.get(form) or form,
+                "event": event_id,
+                "eventLabel": event_labels.get(event_id) or event_id,
+                "instance": instance,
+                "instrument": instrument,
+                "label": label,
+                "baseText": texts[0],
+                "serverText": texts[1],
+                "localText": texts[2] if item["local"] is not None else None,
+                "order": [
+                    event_order.get(event_id, len(event_order)),
+                    form_order.get(form, len(form_order)),
+                    int(instance) if instance.isdigit() else 0,
+                    field_order.get(base_name, len(field_order)),
+                ],
+            }
+
+        return describe
+
     def _field_specs(self) -> dict[str, Any]:
         try:
             bundle = self.bundle()
@@ -1334,6 +1483,12 @@ class DataEntryService:
 
 def describe_value_pair(fields: dict[str, Any], field_name: str, server: Any, local: Any) -> tuple[str, str, str]:
     """A field's label and two of its stored values as the user reads them (choice labels)."""
+    label, server_text, local_text = describe_values(fields, field_name, server, local)
+    return label, server_text, local_text
+
+
+def describe_values(fields: dict[str, Any], field_name: str, *values: Any) -> tuple[str, ...]:
+    """A field's label and some of its stored values as the user reads them (choice labels)."""
     base, _, code = field_name.partition("___")
     spec = fields.get(base)
     label = str(getattr(spec, "field_label", "") or base) if spec else field_name
@@ -1341,8 +1496,20 @@ def describe_value_pair(fields: dict[str, Any], field_name: str, server: Any, lo
     if code:
         # One box of a checkbox field: "1" ticked, "0" not.
         label = f"{label}: {choices.get(code, code)}"
-        return label, *("İşaretli" if str(value) == "1" else "İşaretsiz" for value in (server, local))
-    return label, *(choices.get(str(value), str(value if value is not None else "")) for value in (server, local))
+        return label, *("İşaretli" if str(value) == "1" else "İşaretsiz" for value in values)
+    if str(getattr(spec, "text_validation", "") or "").strip().lower().startswith("date"):
+        return label, *(shown_date(str(value if value is not None else "")) for value in values)
+    return label, *(choices.get(str(value), str(value if value is not None else "")) for value in values)
+
+
+def shown_date(value: str) -> str:
+    """A stored date (2025-03-14, maybe with a time) as people write it: 14.03.2025."""
+    match = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})(.*)", value)
+    return f"{match[3]}.{match[2]}.{match[1]}{match[4]}" if match else value
+
+
+# REDCap's form status field (<form>_complete).
+FORM_STATUS_TEXT = {"": "", "0": "Tamamlanmadı", "1": "Doğrulanmadı", "2": "Tamamlandı"}
 
 
 def merge_key(item: dict[str, Any]) -> str:

@@ -21,46 +21,155 @@ def launch_gui(argv: list[str] | None = None) -> int:
     log_path = install_startup_logging()
     logging.info("Launching LLM Extractor")
     runtime = bootstrap_runtime()
-    ui_mode = resolve_ui_mode(runtime.app_config, argv or sys.argv)
+    argv = argv or sys.argv
+    ui_mode = resolve_ui_mode(runtime.app_config, argv)
+    health = None
     if ui_mode == "web":
+        from webshell.health import WebUiHealth
+
+        health = WebUiHealth(runtime.app_home, app_version(runtime.app_config))
+        ui_mode, software_rendering = plan_web_start(health, argv)
+    if ui_mode == "web":
+        health.starting()
         try:
             from webshell.launch import prepare_web_engine
 
-            prepare_web_engine(runtime.app_config)
+            prepare_web_engine(runtime.app_config, software_rendering=software_rendering)
         except Exception as exc:  # noqa: BLE001 - without the web engine the classic window still works
             log_exception("Web interface could not start; opening the classic window", exc)
+            health.failed(f"the web engine could not be prepared ({type(exc).__name__})")
             ui_mode = "clinical"
-    app = QApplication(argv or sys.argv)
+    app = QApplication(argv)
     logging.info("Qt platform: %s", app.platformName())
     install_qt_translations(app, runtime.settings.ui.language, QLibraryInfo, QLocale, QTranslator)
     app.setApplicationName("LLM Extractor")
     app.setApplicationVersion(app_version(runtime.app_config))
 
-    if ui_mode == "web":
-        from webshell.launch import create_web_window
-
-        window = create_web_window(runtime)
-    elif ui_mode == "legacy":
+    if ui_mode == "legacy":
         from gui.main_window import MainWindow
         from gui.styles import APP_STYLE
 
         app.setStyleSheet(APP_STYLE)
         window = MainWindow(runtime)
     else:
-        from gui.clinical_main_window import ClinicalMainWindow
-        from gui.clinical_styles import CLINICAL_STYLE
-
-        app.setStyleSheet(CLINICAL_STYLE)
-        window = ClinicalMainWindow(runtime)
+        window = open_web_window(app, runtime, health) if ui_mode == "web" else None
+        if window is None:
+            window = create_classic_window(app, runtime)
+    set_main_window(app, window)
     show_main_window(window)
     activate_window(window)
     app.processEvents()
-    QTimer.singleShot(250, lambda: activate_window(window))
-    QTimer.singleShot(750, lambda: activate_window(window))
+    QTimer.singleShot(250, lambda: activate_window(main_window(app)))
+    QTimer.singleShot(750, lambda: activate_window(main_window(app)))
     QTimer.singleShot(1500, lambda: run_deferred_macos_repair_check(app, runtime))
     QTimer.singleShot(3200, lambda: run_deferred_update_check(app, runtime))
     logging.info("Main window shown; log file: %s", log_path)
-    return app.exec()
+    exit_code = app.exec()
+    if health is not None:
+        health.closed()
+    return exit_code
+
+
+def open_web_window(app, runtime, health):
+    """The web window, watched until its page is up; None if it cannot even be created."""
+    from PySide6.QtCore import QTimer
+
+    try:
+        from webshell.launch import create_web_window
+
+        window = create_web_window(runtime)
+    except Exception as exc:  # noqa: BLE001 - the classic window opens instead
+        log_exception("Web window could not be created; opening the classic window", exc)
+        health.failed(f"the web window could not be created ({type(exc).__name__})")
+        return None
+    window.page_ready.connect(health.ready)
+    # Leave the page's signal handler before the web window is torn down.
+    window.page_failed.connect(
+        lambda reason: QTimer.singleShot(0, lambda: fall_back_to_classic(app, runtime, health, reason))
+    )
+    return window
+
+
+def plan_web_start(health, argv: list[str]) -> tuple[str, bool]:
+    """Web or classic for this start, and whether the web engine runs without GPU.
+
+    ``--web-ui`` always tries the web interface, whatever happened before.
+    """
+    plan = health.plan()
+    if not plan.use_web and "--web-ui" not in argv:
+        logging.warning("Opening the classic window: the web interface failed on this machine (%s)", plan.reason)
+        return "clinical", plan.software_rendering
+    if plan.software_rendering:
+        logging.info("Starting the web interface without GPU rendering")
+    return "web", plan.software_rendering
+
+
+def create_classic_window(app, runtime):
+    from gui.clinical_main_window import ClinicalMainWindow
+    from gui.clinical_styles import CLINICAL_STYLE
+
+    app.setStyleSheet(CLINICAL_STYLE)
+    return ClinicalMainWindow(runtime)
+
+
+def set_main_window(app, window) -> None:
+    # Holding it on the app keeps the window alive and lets late timers find the current one.
+    app._llm_extractor_main_window = window
+
+
+def main_window(app):
+    return getattr(app, "_llm_extractor_main_window", None)
+
+
+FALLBACK_MESSAGES = {
+    "tr": {
+        "title": "Klasik arayüz açıldı",
+        "body": "Yeni arayüz bu bilgisayarda açılamadı, bu yüzden uygulama klasik arayüzle açıldı. "
+        "Verileriniz aynı; çalışmaya buradan devam edebilirsiniz.",
+        "retry": "Bir sonraki açılışta yeni arayüz yeniden denenecek.",
+        "stay": "Uygulama güncellenene kadar klasik arayüz açılacak.",
+        "log": "Ayrıntılar günlük dosyasına yazıldı.",
+    },
+    "en": {
+        "title": "Classic interface opened",
+        "body": "The new interface could not open on this computer, so the app opened the classic interface. "
+        "Your data is the same; you can carry on working here.",
+        "retry": "The new interface will be tried again next time.",
+        "stay": "The classic interface will open until the app is updated.",
+        "log": "Details were written to the log file.",
+    },
+}
+
+
+def fallback_message(language: str, will_retry: bool) -> tuple[str, str]:
+    text = FALLBACK_MESSAGES.get(language, FALLBACK_MESSAGES["tr"])
+    return text["title"], " ".join([text["body"], text["retry"] if will_retry else text["stay"], text["log"]])
+
+
+def fall_back_to_classic(app, runtime, health, reason: str) -> None:
+    """The web page did not come up: open the classic window in its place."""
+    web_window = main_window(app)
+    if web_window is None or getattr(web_window, "_fell_back", False):
+        return
+    web_window._fell_back = True
+    health.failed(reason)
+    try:
+        classic = create_classic_window(app, runtime)
+    except Exception as exc:  # noqa: BLE001 - keep the web window rather than leave nothing open
+        log_exception("Classic window could not open after the web interface failed", exc)
+        return
+    set_main_window(app, classic)
+    show_main_window(classic)
+    activate_window(classic)
+    web_window.close()
+    # Closing released the web engine; the window object stays referenced until exit
+    # so it is not destroyed in the middle of Qt's event handling.
+    app._llm_extractor_closed_web_window = web_window
+    logging.info("Switched to the classic window")
+    from PySide6.QtWidgets import QMessageBox
+
+    title, body = fallback_message(runtime.settings.ui.language, health.will_retry_web())
+    QMessageBox.information(getattr(classic, "_window", classic), title, body)
 
 
 def install_qt_translations(app, language: str, q_library_info, q_locale, q_translator) -> None:
@@ -112,6 +221,8 @@ def show_main_window(window) -> None:
 
 
 def activate_window(window) -> None:
+    if window is None:
+        return
     target = getattr(window, "_window", window)
     try:
         from PySide6.QtCore import Qt

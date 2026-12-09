@@ -50,6 +50,11 @@ class ChromiumFlagTests(unittest.TestCase):
         self.assertIn("--disable-gpu", chromium_flags({}, {"LLM_EXTRACTOR_DISABLE_GPU": "1"}, "win32"))
         self.assertIn("--disable-gpu", chromium_flags({"ui": {"disable_gpu": True}}, {}, "win32"))
 
+    def test_gpu_off_after_failed_starts(self) -> None:
+        self.assertEqual(chromium_flags({}, {}, "win32", software_rendering=True), ["--disable-gpu"])
+        both = chromium_flags({"ui": {"disable_gpu": True}}, {}, "win32", software_rendering=True)
+        self.assertEqual(both.count("--disable-gpu"), 1)
+
     def test_devtools_port_only_when_numeric(self) -> None:
         self.assertIn("--remote-debugging-port=9222", chromium_flags({}, {"LLM_EXTRACTOR_DEVTOOLS_PORT": "9222"}, "win32"))
         self.assertEqual(chromium_flags({}, {"LLM_EXTRACTOR_DEVTOOLS_PORT": "x; rm"}, "win32"), [])
@@ -125,6 +130,15 @@ class BridgeTests(unittest.TestCase):
     def test_call_returns_result(self) -> None:
         self.bridge.call("r1", "add", "[2, 3]")
         self.assertEqual(self.wait_for("r1"), {"ok": True, "result": 5})
+
+    def test_first_call_reports_the_page_connected_once(self) -> None:
+        connected: list[bool] = []
+        self.bridge.connected.connect(lambda: connected.append(True))
+        self.bridge.call("c1", "add", "[1, 1]")
+        self.bridge.call("c2", "nope", "[]")
+        self.wait_for("c1")
+        self.wait_for("c2")
+        self.assertEqual(connected, [True])
 
     def test_user_errors_keep_message_and_code(self) -> None:
         self.bridge.call("r2", "failNicely", "[]")

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from PySide6.QtCore import QFile, QIODevice, QUrl
+from PySide6.QtCore import QFile, QIODevice, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineScript, QWebEngineSettings
@@ -13,6 +13,7 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QMainWindow
 
 from webshell.bridge import Bridge
+from webshell.health import StartupWatchdog
 from webshell.scheme import SCHEME, START_URL, create_scheme_handler, webui_root
 
 MIN_WIDTH = 960
@@ -50,6 +51,10 @@ class AppPage(QWebEnginePage):
 
 
 class WebMainWindow(QMainWindow):
+    # The page came up (its scripts reached Python), or it did not; see webshell.health.
+    page_ready = Signal()
+    page_failed = Signal(str)
+
     def __init__(self, runtime: Any, api: Any) -> None:
         super().__init__()
         self.runtime = runtime
@@ -81,9 +86,30 @@ class WebMainWindow(QMainWindow):
         self.view = QWebEngineView(self)
         self.view.setPage(self.page)
         self.setCentralWidget(self.view)
+
+        self.watchdog = StartupWatchdog(
+            lambda ms, fn: QTimer.singleShot(ms, self, fn),
+            on_ready=self.page_ready.emit,
+            on_failure=self._page_did_not_start,
+            on_reload=self.view.reload,
+        )
+        self.page.loadFinished.connect(self.watchdog.load_finished)
+        self.page.renderProcessTerminated.connect(self._render_process_terminated)
+        self.bridge.connected.connect(self.watchdog.page_connected)
+        self.watchdog.start()
         self.view.load(QUrl(START_URL))
 
+    def _render_process_terminated(self, status: Any, exit_code: int) -> None:
+        normal = status == QWebEnginePage.RenderProcessTerminationStatus.NormalTerminationStatus
+        name = getattr(status, "name", str(status))
+        self.watchdog.process_terminated(normal, f"{name}, exit code {exit_code}")
+
+    def _page_did_not_start(self, reason: str) -> None:
+        logging.error("Web interface did not come up: %s", reason)
+        self.page_failed.emit(reason)
+
     def closeEvent(self, event: Any) -> None:  # noqa: N802
+        self.watchdog.stop()
         if not self.isMaximized() and not self.isFullScreen():
             ui = self.runtime.settings.ui
             ui.window_width, ui.window_height = self.width(), self.height()

@@ -17,13 +17,23 @@ def chromium_flags(
     app_config: dict[str, Any],
     environ: dict[str, str] | None = None,
     platform: str | None = None,
+    *,
+    software_rendering: bool = False,
 ) -> list[str]:
-    """Extra Chromium switches. GPU can be turned off for machines with broken drivers."""
+    """Extra Chromium switches. GPU is turned off for machines with broken drivers.
+
+    ``software_rendering`` comes from :class:`webshell.health.WebUiHealth`, which turns
+    it on by itself after the web interface failed to start on this machine.
+    """
     environ = dict(os.environ if environ is None else environ)
     platform = sys.platform if platform is None else platform
     ui_config = app_config.get("ui") if isinstance(app_config.get("ui"), dict) else {}
     flags: list[str] = []
-    if environ.get(DISABLE_GPU_ENV, "").strip().lower() in TRUE_VALUES or ui_config.get("disable_gpu") is True:
+    if (
+        software_rendering
+        or environ.get(DISABLE_GPU_ENV, "").strip().lower() in TRUE_VALUES
+        or ui_config.get("disable_gpu") is True
+    ):
         flags.append("--disable-gpu")
     # On macOS, Qt's accessibility bridge crashes (null pointer in the cocoa plugin)
     # on events from the page's accessibility tree. That tree is built as soon as any
@@ -41,9 +51,9 @@ def chromium_flags(
     return flags
 
 
-def prepare_web_engine(app_config: dict[str, Any]) -> None:
+def prepare_web_engine(app_config: dict[str, Any], *, software_rendering: bool = False) -> None:
     """Call before creating QApplication."""
-    flags = chromium_flags(app_config)
+    flags = chromium_flags(app_config, software_rendering=software_rendering)
     if flags:
         existing = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
         os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(part for part in [existing, *flags] if part)

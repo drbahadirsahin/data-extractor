@@ -71,6 +71,8 @@ def encode(payload: Any) -> str:
 class Bridge(QObject):
     reply = Signal(str, str)
     event = Signal(str, str)
+    # Emitted on the page's first call: its scripts run and the channel works.
+    connected = Signal()
     # Worker threads emit these; queued connections hand them to the UI thread.
     _reply_from_worker = Signal(str, str)
     _event_from_worker = Signal(str, str)
@@ -83,6 +85,7 @@ class Bridge(QObject):
         self._jobs = ThreadPoolExecutor(max_workers=3, thread_name_prefix="bridge-job")
         self._cancelled: set[str] = set()
         self._lock = threading.Lock()
+        self._page_connected = False
         self._reply_from_worker.connect(self.reply, Qt.ConnectionType.QueuedConnection)
         self._event_from_worker.connect(self.event, Qt.ConnectionType.QueuedConnection)
         if hasattr(api, "attach_events"):
@@ -94,6 +97,9 @@ class Bridge(QObject):
 
     @Slot(str, str, str)
     def call(self, request_id: str, method: str, args_json: str) -> None:
+        if not self._page_connected:
+            self._page_connected = True
+            self.connected.emit()
         entry = self.methods.get(method)
         if entry is None:
             self._send(request_id, error=ApiError(f"Bilinmeyen işlem: {method}", code="unknown_method"), method=method)

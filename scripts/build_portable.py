@@ -93,6 +93,12 @@ def ensure_pyinstaller_available() -> None:
         ) from exc
 
 
+# Modules PyInstaller cannot see because only compiled code imports them. PyNaCl's
+# compiled _sodium module needs cffi's _cffi_backend; PyInstaller 6.22 stopped bundling it
+# on its own, and without it the app cannot start (T.C. checks import PyNaCl).
+HIDDEN_IMPORTS = ["_cffi_backend"]
+
+
 def run_pyinstaller(name: str, staged_config: Path, dist_dir: Path, version: str) -> None:
     if sys.platform == "darwin":
         run_macos_pyinstaller(name, staged_config, dist_dir, version)
@@ -124,6 +130,8 @@ def run_pyinstaller(name: str, staged_config: Path, dist_dir: Path, version: str
     ]
     for item in add_data:
         command.extend(["--add-data", item])
+    for module in HIDDEN_IMPORTS:
+        command.extend(["--hidden-import", module])
     command.append(str(ROOT / "main.py"))
     subprocess.run(command, cwd=ROOT, check=True)
 
@@ -186,7 +194,7 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas={datas!r},
-    hiddenimports=[],
+    hiddenimports={HIDDEN_IMPORTS!r},
     hookspath=[],
     hooksconfig={{}},
     runtime_hooks=[],

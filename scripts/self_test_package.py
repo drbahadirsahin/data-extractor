@@ -36,14 +36,21 @@ def unpack(archive: Path, target: Path) -> None:
     if sys.platform == "darwin":
         subprocess.run(["unzip", "-q", str(archive), "-d", str(target)], check=True)
     elif os.name == "nt":
+        # Windows PowerShell, as the updater's launcher uses. Started from PowerShell 7 (as
+        # in CI), it would inherit PowerShell 7's module path and load an Expand-Archive that
+        # does not work on Windows PowerShell; users' updates start from the app, not from
+        # PowerShell 7, so the variable is dropped here only.
+        powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        env = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
         subprocess.run(
             [
-                "powershell",
+                str(powershell),
                 "-NoProfile",
                 "-Command",
                 f"Expand-Archive -LiteralPath '{archive}' -DestinationPath '{target}' -Force",
             ],
             check=True,
+            env=env,
         )
     else:
         with zipfile.ZipFile(archive) as bundle:

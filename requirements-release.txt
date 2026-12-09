@@ -1,10 +1,44 @@
-PyInstaller>=6.0
-PySide6
-certifi
-openpyxl
-pandas
-pydantic
-pypdf
-olefile
-Pillow
-PyNaCl>=1.5
+# Exact versions for release builds, so a new PyInstaller, PySide6 or other release on PyPI
+# cannot change what goes into a package without a commit here. These are the versions of
+# the 2026-12-09 build whose packages passed the self-test on Windows and both macOS builds
+# (workflow run 48274280080).
+#
+# To update: change the versions, run the "Build portable release" workflow by hand without
+# "publish", and keep the change only if every platform passes its tests and self-test.
+# certifi holds the list of trusted HTTPS certificates; refresh it before each release.
+
+# Used by the app and the build
+PyInstaller==6.22.3
+PySide6==6.12.1
+certifi==2026.11.20
+openpyxl==3.1.5
+pandas==3.1.2
+pydantic==2.14.4
+pypdf==7.3.1
+olefile==0.47
+Pillow==13.0.0
+PyNaCl==1.6.2
+
+# Pulled in by the packages above
+altgraph==0.17.5
+annotated-types==0.8.0
+cffi==2.1.1
+et-xmlfile==2.0.0
+macholib==1.16.4; sys_platform == "darwin"
+numpy==2.5.5
+packaging==26.4
+pefile==2024.8.26; sys_platform == "win32"
+pycparser==3.12
+pydantic-core==2.50.5
+pyinstaller-hooks-contrib==2026.11
+PySide6-Addons==6.12.1
+PySide6-Essentials==6.12.1
+PySide6-Pdf==6.12.1.140
+PySide6-WebEngine==6.12.1.140
+python-dateutil==4.0.0
+pywin32-ctypes==0.2.3; sys_platform == "win32"
+setuptools==84.2.1
+shiboken6==6.12.1
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+tzdata==2026.6

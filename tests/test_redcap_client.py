@@ -156,6 +156,28 @@ class RedcapClientTests(unittest.TestCase):
         self.assertEqual(labels["tbbi_bilgiler__tan_arm_1"], "Tıbbi Bilgiler")
         self.assertEqual(labels["izlem_arm_1"], "Kontrol İzlemi")
 
+    def test_the_modules_repeat_rows_read_like_redcaps_export(self) -> None:
+        context = parse_external_module_user_context_response(
+            json.dumps(
+                {
+                    "username": "dr",
+                    "repeating_forms_events": [
+                        {"event_name": "tedavi_arm_1", "form_name": "birincil_kratif_tedavi"},
+                        {"event_name": "zlem_arm_1", "form_name": ""},
+                    ],
+                }
+            )
+        )
+        self.assertEqual(
+            context.repeating_setup,
+            {
+                "repeating_forms": ["birincil_kratif_tedavi"],
+                "repeating_form_event_map": {"birincil_kratif_tedavi": ["tedavi_arm_1"]},
+                "repeating_events": ["zlem_arm_1"],
+            },
+        )
+        self.assertIsNone(parse_external_module_user_context_response('{"username": "dr"}').repeating_setup)
+
     def test_parse_repeating_events_response_supports_json(self) -> None:
         response = json.dumps(
             [

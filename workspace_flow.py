@@ -6,7 +6,7 @@ import json
 import logging
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, Callable
 
 import pandas as pd
 
@@ -154,13 +154,22 @@ def ensure_project_config(
     return config_path
 
 
-def refresh_project_metadata(config_path: str | Path, *, api_url: str, api_token: str) -> dict[str, Any]:
+def refresh_project_metadata(
+    config_path: str | Path,
+    *,
+    api_url: str,
+    api_token: str,
+    module_repeating_setup: Callable[[], dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
     """Download the project's form definitions again, after they changed in REDCap.
 
     Replaces the data dictionary and the form, event and repeat lists. What the user set in
     the project file (extra fields, overrides, AI settings, scan scope) stays. The new
     dictionary is read once before it replaces the old one, so a failed download or an
     unreadable answer leaves everything as it was.
+
+    The repeat lists come from the REDCap module when it gives them
+    (``module_repeating_setup``): REDCap's own export answers only users with design rights.
     """
     config_path = Path(config_path).expanduser().resolve()
     payload = load_json(config_path)
@@ -198,12 +207,19 @@ def refresh_project_metadata(config_path: str | Path, *, api_url: str, api_token
     # Which forms repeat decides how entered data is sent; a refused answer keeps the old
     # lists and is reported, so the user is not left with forms that silently do not repeat.
     repeat_error = None
-    try:
-        repeating = client.export_repeating_setup()
-    except Exception as exc:  # noqa: BLE001
-        repeat_error = str(exc).strip() or type(exc).__name__
-        logging.warning("Project metadata: repeating forms not refreshed (%s)", type(exc).__name__)
-    else:
+    repeating = None
+    if module_repeating_setup is not None:
+        try:
+            repeating = module_repeating_setup()
+        except Exception as exc:  # noqa: BLE001 - REDCap's own export is tried next
+            logging.info("Project metadata: module gave no repeating forms (%s)", type(exc).__name__)
+    if repeating is None:
+        try:
+            repeating = client.export_repeating_setup()
+        except Exception as exc:  # noqa: BLE001
+            repeat_error = str(exc).strip() or type(exc).__name__
+            logging.warning("Project metadata: repeating forms not refreshed (%s)", type(exc).__name__)
+    if repeating is not None:
         payload.update({key: dict(value) if isinstance(value, dict) else list(value) for key, value in repeating.items()})
     payload["dictionary_legend"] = dict(legend)
 

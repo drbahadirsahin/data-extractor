@@ -478,7 +478,12 @@ class ProjectService:
                     f"Bu projenin dosyası uygulama klasörünün dışında ({config_path}); form tanımları orada elle güncellenir.",
                     code="config_not_managed",
                 )
-            counts = workspace_flow.refresh_project_metadata(config_path, api_url=project.api_url, api_token=token)
+            counts = workspace_flow.refresh_project_metadata(
+                config_path,
+                api_url=project.api_url,
+                api_token=token,
+                module_repeating_setup=lambda: self._module_repeating_setup(project, token),
+            )
         except ServiceError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -487,6 +492,15 @@ class ProjectService:
         self.settings.preferred_project_config_path = str(config_path)
         self.runtime.settings_store.save(self.settings)
         return counts
+
+    def _module_repeating_setup(self, project: RedcapProjectToken, token: str) -> dict[str, Any] | None:
+        """Repeating forms and events as the REDCap module gives them; ``None`` without the module."""
+        module_config = load_redcap_user_context_module_config(self.runtime.app_config)
+        if not module_config.can_request:
+            return None
+        client = self.client_factory(api_url=project.api_url, api_token=token)
+        context = client.get_external_module_user_context(prefix=module_config.prefix, action=module_config.action)
+        return getattr(context, "repeating_setup", None)
 
     def can_switch_dag(self, project: RedcapProjectToken | None = None) -> bool:
         """Whether the server lets this user move between their groups."""

@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from redcap_client import parse_repeating_setup_rows
 from workspace_flow import (
     build_scoped_project_config,
     default_search_roots,
@@ -60,7 +61,7 @@ class RefreshProjectMetadataTests(unittest.TestCase):
         self.config = self.root / "project_config_17.json"
         self.config.write_text(json.dumps(blank, ensure_ascii=False), encoding="utf-8")
 
-    def refresh(self, dictionary: str, *, events=None, repeating=None):
+    def refresh(self, dictionary: str, *, events=None, repeating=None, module=None):
         with (
             patch("workspace_flow.RedcapClient.export_metadata_csv", return_value=dictionary),
             patch("workspace_flow.RedcapClient.export_instruments", return_value={"demo": "Demografi", "lab": "Laboratuvar"}),
@@ -71,7 +72,9 @@ class RefreshProjectMetadataTests(unittest.TestCase):
             ),
             patch("workspace_flow.RedcapClient.export_form_event_mapping", return_value={}),
         ):
-            return refresh_project_metadata(self.config, api_url="https://redcap.example/api/", api_token="secret")
+            return refresh_project_metadata(
+                self.config, api_url="https://redcap.example/api/", api_token="secret", module_repeating_setup=module
+            )
 
     def test_new_forms_arrive_and_the_users_settings_stay(self) -> None:
         new = api_dictionary(
@@ -98,6 +101,19 @@ class RefreshProjectMetadataTests(unittest.TestCase):
         result = self.refresh(self.old_dictionary, repeating=refused)
         self.assertEqual(result["repeatError"], "You do not have permissions to use the API")
         self.assertEqual(json.loads(self.config.read_text(encoding="utf-8"))["repeating_forms"], ["demo"])
+
+    def test_the_module_gives_the_repeat_list_redcap_refuses(self) -> None:
+        # Data entry users lack the design rights REDCap's own export asks for.
+        refused = lambda payload: '{"error": "You do not have permissions to use the API"}'  # noqa: E731
+        rows = [{"event_name": "", "form_name": "lab"}]
+        result = self.refresh(self.old_dictionary, repeating=refused, module=lambda: parse_repeating_setup_rows(rows))
+        self.assertIsNone(result["repeatError"])
+        self.assertEqual(json.loads(self.config.read_text(encoding="utf-8"))["repeating_forms"], ["lab"])
+
+    def test_an_older_module_leaves_it_to_redcap(self) -> None:
+        result = self.refresh(self.old_dictionary, module=lambda: None)
+        self.assertIsNone(result["repeatError"])
+        self.assertEqual(json.loads(self.config.read_text(encoding="utf-8"))["repeating_forms"], ["lab"])
 
     def test_an_unreadable_answer_changes_nothing(self) -> None:
         before = self.config.read_text(encoding="utf-8")

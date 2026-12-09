@@ -252,7 +252,14 @@ class RefreshMetadataTests(ConnectionFixture):
             self.assertEqual(self.service.refresh_metadata(), {"forms": 3, "fields": 40})
         path, = refresh.call_args.args
         self.assertEqual(path.name, "project_config_17.json")
-        self.assertEqual(refresh.call_args.kwargs, {"api_url": URL, "api_token": TOKEN})
+        kwargs = dict(refresh.call_args.kwargs)
+        from_module = kwargs.pop("module_repeating_setup")
+        self.assertEqual(kwargs, {"api_url": URL, "api_token": TOKEN})
+        self.assertIsNone(from_module(), "this module sends no repeat list")
+        rows = [{"event_name": "tedavi_arm_1", "form_name": "birincil_kratif_tedavi"}]
+        context = user_context_from_external_module_payload({"username": "ayse", "repeating_forms_events": rows})
+        with mock.patch.object(FakeConnectClient, "get_external_module_user_context", return_value=context):
+            self.assertEqual(from_module()["repeating_form_event_map"], {"birincil_kratif_tedavi": ["tedavi_arm_1"]})
 
     def test_a_project_file_outside_the_app_folder_is_left_alone(self) -> None:
         self.connect()

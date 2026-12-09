@@ -41,6 +41,8 @@ class RedcapUserContext:
     app_admin: bool | None = None
     ai: dict[str, Any] | None = field(default=None, repr=False)  # the module's AI service, key included
     ai_rules: dict[str, Any] | None = None  # the module's central AI instructions
+    # Repeating forms and events from the module; REDCap's own export needs design rights.
+    repeating_setup: dict[str, Any] | None = None
 
 
 @dataclass
@@ -796,4 +798,20 @@ def build_user_context(row: dict[str, Any]) -> RedcapUserContext:
         app_admin=coerce_optional_bool(row.get("app_admin")),
         ai=dict(row["ai"]) if isinstance(row.get("ai"), dict) else None,
         ai_rules=dict(row["ai_rules"]) if isinstance(row.get("ai_rules"), dict) else None,
+        repeating_setup=parse_repeating_setup_rows(row.get("repeating_forms_events")),
     )
+
+
+def parse_repeating_setup_rows(rows: Any) -> dict[str, Any] | None:
+    """Rows shaped like REDCap's repeatingFormsEvents export, as the project file keeps them.
+
+    ``None`` when the rows are missing (an older module, or REDCap's setting unreadable).
+    """
+    if not isinstance(rows, list):
+        return None
+    text = json.dumps([row for row in rows if isinstance(row, dict)])
+    return {
+        "repeating_forms": parse_repeating_forms_response(text),
+        "repeating_form_event_map": parse_repeating_form_event_map_response(text),
+        "repeating_events": parse_repeating_events_response(text),
+    }

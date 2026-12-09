@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 import workspace_flow
-from llm_settings import default_llm_settings
 from redcap_client import RedcapClient, has_redcap_user_context_value, load_redcap_user_context_module_config
 from release_profile import app_version
 from services.errors import ServiceError
@@ -394,7 +393,6 @@ class ProjectService:
                 project_name=project.project_title,
                 api_url=checked["api_url"],
                 api_token=checked["token"],
-                default_llm_settings=default_llm_settings(self.runtime),
                 project_defaults=(self.runtime.app_config or {}).get("project_defaults", {}),
             )
         except Exception as exc:  # noqa: BLE001
@@ -452,7 +450,6 @@ class ProjectService:
                 project_name=project.project_name,
                 api_url=project.api_url,
                 api_token=token,
-                default_llm_settings=default_llm_settings(self.runtime),
                 project_defaults=(self.runtime.app_config or {}).get("project_defaults", {}),
             )
             if managed_dir not in Path(config_path).resolve().parents:

@@ -25,8 +25,7 @@ from excel_import import (
     sample_column_values,
 )
 from gui.i18n import tr
-from llm_provider import API_KEY_PROVIDER_NAMES, can_resolve_api_key
-from llm_settings import default_llm_settings, is_ollama_base_url
+from llm_settings import is_ollama_base_url
 from run_extraction import ExtractionFieldResult
 from services.ai import resolve_ai
 from services.data_entry import effective_data_entry_llm_settings, optional_data_entry_llm_settings
@@ -73,7 +72,12 @@ def tc_field_spec(form_name: str) -> FieldSpec:
 
 
 def excel_llm_settings(runtime: Any, bundle: WorkspaceBundle) -> dict[str, Any]:
-    """AI settings for column suggestions and value fixes (``build_excel_llm_settings`` of the classic window)."""
+    """AI settings for column suggestions and value fixes (``build_excel_llm_settings`` of the classic window).
+
+    Always the service ``services.ai`` names. A service whose access key is missing on this
+    computer fails with that said; it never falls back to a server in this computer's own
+    settings, which older releases filled in and the REDCap module did not choose.
+    """
     settings = effective_data_entry_llm_settings(runtime, bundle)
     provider = str(settings.get("provider", "ollama")).strip().lower()
     base_url = str(settings.get("base_url", "") or "")
@@ -83,10 +87,6 @@ def excel_llm_settings(runtime: Any, bundle: WorkspaceBundle) -> dict[str, Any]:
         settings["think"] = bool(settings.get("think", False))
         settings.setdefault("options", {"num_ctx": 32768})
         settings.pop("use_json_schema", None)
-        return settings
-    selected = runtime.settings.inference.selected_provider or runtime.inference_recommendation.mode
-    if provider in API_KEY_PROVIDER_NAMES and not can_resolve_api_key(settings) and selected in {"local_ollama", "remote_ollama"}:
-        return default_llm_settings(runtime)
     return settings
 
 

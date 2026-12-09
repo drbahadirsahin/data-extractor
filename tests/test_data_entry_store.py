@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,6 +24,27 @@ class DataEntryStoreTests(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'view' AND name = 'redcap_data'"
                 ).fetchone()
             self.assertIsNotNone(row)
+
+    def test_the_first_call_prepares_the_database(self) -> None:
+        # After an update, sending or checking a patient may come before the record list.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "data_entry.sqlite3"
+            with sqlite3.connect(path) as db:
+                db.executescript(
+                    """
+                    CREATE TABLE data_entry_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    INSERT INTO data_entry_meta VALUES ('schema_version', '2');
+                    CREATE TABLE identity_hash_map (project_id TEXT, tc_hash TEXT, record TEXT);
+                    """
+                )
+            db.close()
+            store = DataEntryStore(path)
+            self.assertEqual(store.provisional_records("17"), [])
+            self.assertIsNone(store.record_for_identity_value("17", "v", "k"))
+            self.assertEqual(store.schema_version(), 3)
+            with store.connect() as db:
+                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            self.assertNotIn("identity_hash_map", tables)
 
     def test_identity_index_round_trip_is_per_key(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

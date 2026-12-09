@@ -145,7 +145,9 @@ class SaveConnectionTests(ConnectionFixture):
         project = settings.redcap.saved_project_tokens[0]
         self.assertEqual((project.username, project.data_access_group, project.app_admin), ("ayse", "Merkez A", False))
         self.assertEqual(self.configs[0]["api_token"], TOKEN)
-        self.assertEqual(self.configs[0]["default_llm_settings"]["provider"], "ollama")
+        # The project file gets no AI settings: AI comes from the REDCap module (services.ai),
+        # and this computer's own settings may still name a server an older release set.
+        self.assertNotIn("default_llm_settings", self.configs[0])
         self.assertTrue(settings.preferred_project_config_path.endswith("project_config_17.json"))
         info = self.service.session_info()
         self.assertTrue(info["connected"])

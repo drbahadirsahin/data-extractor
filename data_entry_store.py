@@ -64,10 +64,16 @@ class DataEntryStore:
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
+        self._ready = False
 
     def initialize(self) -> None:
+        """Create the tables and bring an older release's database up to this layout.
+
+        Runs on the first ``connect`` too, so no call can meet a database still in an older
+        layout: after an update, sending or checking a patient may come before the record list.
+        """
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connect() as db:
+        with self._open() as db:
             db.executescript(
                 """
                 PRAGMA foreign_keys = ON;
@@ -212,9 +218,17 @@ class DataEntryStore:
                 """,
                 (str(SCHEMA_VERSION),),
             )
+        self._ready = True
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
+        if not self._ready:
+            self.initialize()
+        with self._open() as db:
+            yield db
+
+    @contextmanager
+    def _open(self) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.db_path)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys = ON")

@@ -70,6 +70,19 @@ class AiSourceTests(unittest.TestCase):
         dialog = SimpleNamespace(runtime=runtime_with(MODULE_AI), bundle=object())
         self.assertEqual(ReviewDialog.build_submission_llm_settings(dialog)["model"], "qwen3-32b")
 
+    def test_excel_import_never_falls_back_to_this_computers_own_server(self) -> None:
+        # The module's service needs a key this computer does not hold yet, and an older
+        # release left a remote Ollama server in this computer's settings.
+        from services.spreadsheet_import import excel_llm_settings
+
+        runtime = runtime_with({**MODULE_AI, "has_key": True})
+        runtime.settings.inference.selected_provider = "remote_ollama"
+        runtime.settings.inference.remote_ollama_base_url = "http://192.168.1.50:11434"
+        runtime.inference_recommendation = SimpleNamespace(mode="remote_ollama")
+        settings = excel_llm_settings(runtime, bundle=None)
+        self.assertEqual((settings["base_url"], settings["model"]), ("http://10.0.0.5:8000/v1", "qwen3-32b"))
+        self.assertNotIn("192.168.1.50", json.dumps(settings))
+
     def test_extraction_sends_only_the_settings_it_was_given(self) -> None:
         import run_extraction
 

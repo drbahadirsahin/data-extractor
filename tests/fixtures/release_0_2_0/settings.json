@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "first_run_completed": true,
+  "portable_mode": false,
+  "workspace_root": null,
+  "preferred_project_config_path": null,
+  "last_system_recommendation": "remote_ollama",
+  "inference": {
+    "mode": "managed",
+    "selected_provider": "llm_gateway",
+    "local_ollama_base_url": "http://127.0.0.1:11434",
+    "remote_ollama_base_url": null,
+    "openai_compatible_base_url": "https://llm-gateway.example/v1",
+    "openai_compatible_model": "deepseek/deepseek-v4-flash",
+    "timeout_seconds": 600,
+    "api_key_secret_name": "llm_api_key"
+  },
+  "redcap": {
+    "api_url": "http://127.0.0.1:9/redcap/api/",
+    "api_token_secret_name": "redcap_api_token",
+    "selected_project_id": "900",
+    "selected_project_name": "Sentetik Yükseltme Çalışması",
+    "selected_project_token_secret_name": "redcap_project_900_token",
+    "saved_project_tokens": [
+      {
+        "api_url": "http://127.0.0.1:9/redcap/api/",
+        "project_id": "900",
+        "project_name": "Sentetik Yükseltme Çalışması",
+        "token_secret_name": "redcap_project_900_token",
+        "username": "sentetik_kullanici",
+        "data_access_group_id": null,
+        "data_access_group": null,
+        "data_access_group_unique_name": null,
+        "can_switch_data_access_group": null,
+        "available_data_access_groups": []
+      }
+    ]
+  },
+  "ui": {
+    "language": "tr",
+    "last_open_directory": null,
+    "window_width": 1180,
+    "window_height": 760
+  }
+}

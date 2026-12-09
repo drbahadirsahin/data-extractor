@@ -213,6 +213,23 @@ class ProjectService:
             )
         return token
 
+    def should_show_intro(self) -> bool:
+        """Whether to show the one-time note on the new interface.
+
+        For people who used an earlier release on this computer, the first time they see the
+        new interface; not for those who set the app up in it.
+        """
+        return (
+            self.current() is not None
+            and bool(self.settings.first_run_completed)
+            and not self.settings.ui.web_intro_seen
+        )
+
+    def dismiss_intro(self) -> None:
+        if not self.settings.ui.web_intro_seen:
+            self.settings.ui.web_intro_seen = True
+            self.runtime.settings_store.save(self.settings)
+
     def session_info(self) -> dict[str, Any]:
         project = self.current()
         app_config = self.runtime.app_config or {}
@@ -240,6 +257,7 @@ class ProjectService:
             "apiUrlLocked": bool(redcap_config.get("api_url")),
             "version": app_version(app_config),
             "language": self.settings.ui.language,
+            "showIntro": self.should_show_intro(),
         }
         if project is not None:
             options = dag_options(project)
@@ -381,6 +399,9 @@ class ProjectService:
         apply_user_context_to_project_token(token, checked["context"], self.runtime.secrets_store)
         upsert_project_token(redcap.saved_project_tokens, token)
         self._select(token)
+        if not self.settings.first_run_completed:
+            # Set up in the new interface from the start: nothing to introduce.
+            self.settings.ui.web_intro_seen = True
         self.settings.first_run_completed = True
         self.runtime.settings_store.save(self.settings)
         self._checked = None

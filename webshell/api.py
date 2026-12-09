@@ -74,6 +74,12 @@ class WebApi:
         info["desktop"] = True
         return info
 
+    @expose("dismissIntro")
+    def dismiss_intro(self) -> bool:
+        """The one-time note on the new interface was read; do not show it again."""
+        self.projects.dismiss_intro()
+        return True
+
     @expose("refreshContext", kind="job")
     def refresh_context(self, progress: Any = None, cancelled: Any = None) -> bool:
         """Ask the server again who this user is in the project (rights, groups, administrator).

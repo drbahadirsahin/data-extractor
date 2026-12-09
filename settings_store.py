@@ -157,6 +157,8 @@ class UISettings:
     last_open_directory: str | None = None
     window_width: int = 1180
     window_height: int = 760
+    # The one-time note on the new interface was shown (or this computer started out on it).
+    web_intro_seen: bool = False
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any] | None) -> "UISettings":
@@ -166,6 +168,7 @@ class UISettings:
             last_open_directory=coerce_optional_str(payload.get("last_open_directory")),
             window_width=int(payload.get("window_width", 1180)),
             window_height=int(payload.get("window_height", 760)),
+            web_intro_seen=payload.get("web_intro_seen") is True,
         )
 
 

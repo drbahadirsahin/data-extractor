@@ -115,6 +115,13 @@ class UpgradeFromReleaseTests(unittest.TestCase):
         self.assertEqual(sent, [("2", "notlar", "Gönderilmemiş sentetik not"), ("3", "psa", "5.6")])
         self.assertEqual({item["id"]: item["pending"] for item in self.api.records()}, {"1": 0, "2": 0, "3": 0})
 
+    def test_the_new_interface_is_introduced_once(self) -> None:
+        self.assertTrue(self.api.session()["showIntro"])
+        self.api.dismiss_intro()
+        self.assertFalse(self.api.session()["showIntro"])
+        again = WebApi(bootstrap_runtime(self.home))
+        self.assertFalse(again.session()["showIntro"])
+
     def test_the_old_cloud_ai_service_is_never_used(self) -> None:
         status = self.api.ai_status()
         self.assertEqual((status["source"], status["ready"]), ("none", False))

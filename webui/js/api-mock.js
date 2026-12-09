@@ -8,11 +8,14 @@ const clone = (x) => JSON.parse(JSON.stringify(x));
 const NOT_ADMIN = new URLSearchParams(location.search).has("user");
 // ?new starts as on a fresh computer: no project connected yet.
 const FRESH = new URLSearchParams(location.search).has("new");
+// ?intro starts as right after an update from a release with the classic window.
+const INTRO = new URLSearchParams(location.search).has("intro");
 
 const state = {
   projects: FRESH ? [] : clone(D.PROJECTS), checked: null,
   project: FRESH ? null : "17", dag: "marmara", dagSelection: ["marmara"], lastSync: FRESH ? null : "Bugün 09:30", nextId: 15,
   tcIndex: { "10000000146": "17-6" },
+  introSeen: !INTRO,
   // Older records nobody has bound to a patient yet.
   unlinked: new Set(["17-2", "17-7", "17-9", "17-12"]),
   // Fields chosen for the last document scan (the project file keeps it in the app).
@@ -195,8 +198,10 @@ export const mockApi = {
       lastSync: state.lastSync, pending, apiUrl: D.API_URL, apiUrlLocked: true, version: "0.3.0-dev", channel: "early",
       // ?user shows the app as someone who is not an app administrator sees it.
       isAdmin: !NOT_ADMIN, canBulkLink: !NOT_ADMIN,
+      showIntro: !state.introSeen,
     };
   },
+  async dismissIntro() { state.introSeen = true; return true; },
   async setDagSelection(ids) {
     await wait(150);
     if (!ids.length) throw Object.assign(new Error("En az bir grup seçin."), { code: "no_dag_selected" });

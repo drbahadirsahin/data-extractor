@@ -2,8 +2,8 @@ import { html, render, useState, useEffect } from "./lib.js";
 import { icon } from "./icons.js";
 import { api, desktop } from "./api.js";
 import { on } from "./bridge.js";
-import { S, set, useStore, ROUTES, go, toast, bump } from "./store.js";
-import { fmtWhen, errorText, selectedDagsLabel } from "./ui.js";
+import { S, set, useStore, ROUTES, go, toast, bump, openModal, closeModal } from "./store.js";
+import { fmtWhen, errorText, selectedDagsLabel, Modal } from "./ui.js";
 import { RecordsView, runSync, sendAll } from "./views/records.js";
 import { RecordView, leaveFormGuard, formIsDirty } from "./views/record.js";
 import { DocumentsView, ExcelView } from "./views/importing.js";
@@ -130,8 +130,45 @@ function NotPortedView({ route }) {
   </div></div>`;
 }
 
+// Shown once to people who used a release with the classic window: the first time they
+// see this interface, they should know nothing was lost and where things are now.
+const INTRO_ITEMS = [
+  { icon: "records", title: "Kayıtlar", text: "Hastaları arayın, formları açın, değişiklikleri REDCap'e gönderin." },
+  { icon: "doc", title: "Belgelerden aktar", text: "Hasta belgelerindeki bilgileri yapay zekâyla forma aktarın." },
+  { icon: "table", title: "Excel'den aktar", text: "Bir tablodaki hastaları kontrol edip REDCap'e gönderin." },
+  { icon: "settings", title: "Ayarlar (sağ üstteki düğme)", text: "REDCap bağlantısı, yapay zekâ ve uygulama ayarları." },
+];
+
+function IntroModal({ pending }) {
+  const done = () => closeModal(true);
+  return html`<${Modal} title="LLM Extractor yenilendi" onClose=${done}
+    footer=${html`<button class="btn primary" onClick=${done}>Başlayalım</button>`}>
+    <p>Uygulamanın görünümü baştan yenilendi. Kayıtlarınız, ayarlarınız ve REDCap bağlantınız olduğu gibi duruyor.</p>
+    ${pending > 0 && html`<div class="notice warn">${icon("send")}<div class="txt"><strong>${pending} değişikliğiniz henüz REDCap'e gönderilmedi.</strong><span> Kaybolmadı; Kayıtlar sayfasının üstündeki “Hepsini gönder” ile gönderebilirsiniz.</span></div></div>`}
+    <ul class="intro-list">
+      ${INTRO_ITEMS.map((item) => html`<li key=${item.title}><span class="intro-ico">${icon(item.icon)}</span><div><strong>${item.title}</strong><span>${item.text}</span></div></li>`)}
+    </ul>
+    <p class="muted">Alışana kadar eski pencereyi Ayarlar › Uygulama › “Klasik arayüzü aç” ile açabilirsiniz. İkisi de aynı verileri kullanır.</p>
+  <//>`;
+}
+
+let introOpened = false;
+
+function useIntro(s) {
+  const show = !!(s.session && s.session.showIntro) && s.route !== "welcome" && !s.modal;
+  useEffect(() => {
+    if (!show || introOpened) return;
+    introOpened = true;
+    openModal(IntroModal, { pending: S.session.pending || 0 }).then(() => {
+      set({ session: { ...S.session, showIntro: false } });
+      api.dismissIntro().catch(() => {});
+    });
+  }, [show]);
+}
+
 function App() {
   const s = useStore();
+  useIntro(s);
   // An administrator screen is not reachable by address either.
   const adminOnly = s.session && s.route === "tc-bulk" && !s.session.canBulkLink;
   useEffect(() => {

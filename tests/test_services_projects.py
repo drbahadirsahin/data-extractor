@@ -186,6 +186,36 @@ class SaveConnectionTests(ConnectionFixture):
         self.assertIsNone(self.runtime.settings.preferred_project_config_path)
 
 
+class IntroTests(ConnectionFixture):
+    """The one-time note on the new interface: for people who used an earlier release."""
+
+    def test_someone_setting_the_app_up_in_the_new_interface_does_not_get_it(self) -> None:
+        self.connect()
+        self.assertTrue(self.runtime.settings.ui.web_intro_seen)
+        self.assertFalse(self.service.session_info()["showIntro"])
+
+    def test_someone_who_used_an_earlier_release_gets_it_once(self) -> None:
+        self.connect()
+        self.runtime.settings.ui.web_intro_seen = False  # as an earlier release left the settings
+        self.assertTrue(self.service.session_info()["showIntro"])
+        saved = self.runtime.settings_store.saved
+        self.service.dismiss_intro()
+        self.assertFalse(self.service.session_info()["showIntro"])
+        self.assertEqual(self.runtime.settings_store.saved, saved + 1)
+        self.service.dismiss_intro()
+        self.assertEqual(self.runtime.settings_store.saved, saved + 1)
+
+    def test_adding_another_project_later_does_not_hide_it(self) -> None:
+        self.connect()
+        self.runtime.settings.ui.web_intro_seen = False
+        self.connect()
+        self.assertTrue(self.service.session_info()["showIntro"])
+
+    def test_not_without_a_project(self) -> None:
+        self.runtime.settings.first_run_completed = True
+        self.assertFalse(self.service.session_info()["showIntro"])
+
+
 class RemoveProjectTests(ConnectionFixture):
     def test_removing_the_active_project_moves_to_another(self) -> None:
         self.connect(OTHER_TOKEN)

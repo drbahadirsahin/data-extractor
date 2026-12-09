@@ -9,6 +9,7 @@ export const desktop = inDesktop();
 const desktopApi = {
   session: () => call("session"),
   refreshContext: () => call("refreshContext"),
+  dismissIntro: () => call("dismissIntro"),
   setProject: (id) => call("setProject", id),
   setDagSelection: (ids) => call("setDagSelection", ids),
 

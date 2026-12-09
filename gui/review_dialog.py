@@ -35,8 +35,6 @@ from PySide6.QtWidgets import (
 from gui.i18n import tr
 from data_entry_store import DataEntryStore
 from identity_registry_client import IdentityRegistryError
-from llm_provider import merge_llm_settings
-from release_profile import show_model_settings
 from redcap_client import RedcapClient, RedcapAPIError
 from run_extraction import ExtractionFieldResult
 from submission_service import (
@@ -899,11 +897,13 @@ class ReviewDialog(QDialog):
             progress.close()
 
     def build_submission_llm_settings(self) -> dict[str, Any] | None:
+        """The AI service in use (see ``services.ai``), or None: values are then fixed by hand."""
         if self.runtime is None or self.bundle is None:
             return None
-        if not show_model_settings(self.runtime.app_config):
-            return dict(self.runtime.app_config.get("llm", {}) or {})
-        return merge_llm_settings(self.runtime.app_config.get("llm", {}), self.bundle.config.llm)
+        from services.ai import resolve_ai
+
+        settings = resolve_ai(self.runtime).settings
+        return dict(settings) if settings is not None else None
 
     def prompt_for_tc_identity(self, patient_label: str) -> str | None:
         while True:

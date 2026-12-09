@@ -171,7 +171,6 @@ function RedcapSettings() {
 // this computer only.
 const SOURCE_TEXT = {
   override: "Bu bilgisayardaki yönetici deneme ayarı",
-  app: "Uygulamanın yerleşik ayarı",
   none: "Ayarlanmamış",
 };
 const sourceText = (st) => (st.source === "module"
@@ -219,7 +218,6 @@ function AiSettings() {
           <dt>Sunucu</dt><dd style="font-family:var(--mono);overflow-wrap:anywhere">${st.server}</dd>
           <dt>Model</dt><dd style="font-family:var(--mono);overflow-wrap:anywhere">${st.model}</dd>
         </dl>`}
-        ${st.source === "app" && html`<p class="help" style="margin-top:12px">REDCap modülü bu proje için henüz yapay zekâ ayarı göndermiyor; uygulamanın yerleşik test ayarı kullanılıyor. Modül güncellendiğinde onun ayarı geçerli olur.</p>`}
         ${st.source === "override" && html`<p class="help" style="margin-top:12px">REDCap modülündeki ayar bu bilgisayarda devre dışı. Aşağıdan “Modülün ayarına dön” ile geri alabilirsiniz.</p>`}
         ${st.ready && html`<div style="display:flex;gap:12px;margin-top:16px;align-items:center;flex-wrap:wrap">
           <button class="btn" disabled=${!!busy} onClick=${test}>${busy === "test" ? "Deneniyor…" : "Bağlantıyı dene"}</button>

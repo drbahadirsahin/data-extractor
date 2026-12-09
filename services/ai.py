@@ -5,9 +5,11 @@ Patient text goes to this service, so the app does not choose it on its own. In 
 1. an app administrator's own service on this computer, to try a model or a server, when
    switched on (and only while the server still says the user is an app administrator);
 2. the service the REDCap module sets, system-wide or for the project; it comes with the
-   user context, so a new model or server reaches every computer without a new release;
-3. the app's built-in default, only while the module has said nothing about AI (an older
-   module). Once the module says that no service is set, AI stays off.
+   user context, so a new model or server reaches every computer without a new release.
+
+There is no built-in default: until the module names a service, AI stays off. Patient data
+must only reach the server the institution chose (KVKK), never one baked into a release.
+Every AI call in the app, the classic window's included, takes its settings from here.
 """
 
 from __future__ import annotations
@@ -46,7 +48,7 @@ NOT_CONFIGURED_TEXT = (
 
 @dataclass
 class ResolvedAi:
-    source: str  # override, module, app or none
+    source: str  # override, module or none
     settings: dict[str, Any] | None  # provider settings; None when AI is off
     service: dict[str, Any] = field(default_factory=dict)  # what is shown: protocol, base_url, model, ...
 
@@ -74,13 +76,6 @@ def resolve_ai(runtime: Any, project: RedcapProjectToken | None = None) -> Resol
             return ResolvedAi("none", None, dict(service))
         key = ai_key_secret_name(project.project_id) if service.get("has_key") else None
         return ResolvedAi("module", ai_service_llm_settings(service, key_secret_name=key), dict(service))
-    app_llm = dict((runtime.app_config or {}).get("llm", {}) or {})
-    if app_llm.get("model") and app_llm.get("base_url"):
-        return ResolvedAi(
-            "app",
-            app_llm,
-            {"protocol": app_llm.get("provider"), "base_url": app_llm.get("base_url"), "model": app_llm.get("model")},
-        )
     return ResolvedAi("none", None, {})
 
 
@@ -205,7 +200,7 @@ class AiService:
             "source": resolved.source,
             "ready": resolved.ready,
             "scope": service.get("source") if resolved.source in {"module", "none"} else None,
-            "protocol": PROTOCOL_TEXT.get(str(service.get("protocol") or ""), "Uygulama ağ geçidi") if resolved.ready else None,
+            "protocol": PROTOCOL_TEXT.get(str(service.get("protocol") or "")) if resolved.ready else None,
             "server": server_text(service.get("base_url")) if resolved.ready else None,
             "model": service.get("model") if resolved.ready else None,
             "message": None if resolved.ready else (NOT_CONFIGURED_TEXT if project is not None else "Önce bir REDCap projesi bağlayın."),

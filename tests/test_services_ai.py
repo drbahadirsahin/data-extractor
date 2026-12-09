@@ -166,11 +166,13 @@ class ModuleServiceTests(AiFixture):
         self.assertEqual(resolve_ai(self.runtime).source, "module")
         self.assertEqual(self.runtime.secrets_store.get(ai_key_secret_name("17")), SERVER_KEY)
 
-    def test_without_any_word_from_the_module_the_app_default_is_used(self) -> None:
+    def test_without_any_word_from_the_module_ai_stays_off(self) -> None:
+        # The runtime still carries an older release's built-in gateway: it is never used.
+        self.assertIn("llm", self.runtime.app_config)
         resolved = resolve_ai(self.runtime)
-        self.assertEqual((resolved.source, resolved.settings["model"]), ("app", "cheap/model"))
-        self.runtime.app_config.pop("llm")
-        self.assertEqual(resolve_ai(self.runtime).source, "none")
+        self.assertEqual((resolved.source, resolved.settings), ("none", None))
+        with self.assertRaises(ServiceError):
+            require_ai_settings(self.runtime)
 
     def test_removing_the_project_drops_its_ai_key(self) -> None:
         self.refresh(ai=MODULE_AI)

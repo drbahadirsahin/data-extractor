@@ -19,8 +19,7 @@ from excel_import import (
 from gui.i18n import tr
 from gui.extraction_worker import PendingPatientJob, PatientQueueExtractionWorker
 from gui.view_models import provider_label_for_key
-from llm_settings import DEFAULT_OPENROUTER_MODEL, is_ollama_base_url, managed_llm_settings_from_config
-from llm_provider import API_KEY_PROVIDER_NAMES, can_resolve_api_key, merge_llm_settings
+from llm_settings import DEFAULT_OPENROUTER_MODEL, managed_llm_settings_from_config
 from project_config import ProjectConfig
 from release_profile import show_model_settings
 from runtime_context import RuntimeContext
@@ -2141,32 +2140,20 @@ class WorkspacePage:
             ("name_family_first_2", tr("excel_transform_name_family_first_2", self.language)),
         ]
 
-    def build_excel_llm_settings(self) -> dict[str, Any]:
-        if not self.bundle:
-            return {}
-        settings = self.effective_llm_settings()
-        provider = str(settings.get("provider", "ollama")).strip().lower()
-        base_url = str(settings.get("base_url", "") or "")
-        if provider in {"openai", "openai_compatible", "openrouter"} and is_ollama_base_url(base_url):
-            settings["provider"] = "ollama"
-            settings["stream"] = True
-            settings["think"] = bool(settings.get("think", False))
-            settings.setdefault("options", {"num_ctx": 32768})
-            settings.pop("use_json_schema", None)
-            return settings
-        selected_provider = self.runtime.settings.inference.selected_provider or self.runtime.inference_recommendation.mode
-        missing_api_key = (
-            provider in API_KEY_PROVIDER_NAMES
-            and not can_resolve_api_key(settings)
-        )
-        if missing_api_key and selected_provider in {"local_ollama", "remote_ollama"}:
-            return self.build_project_llm_defaults()
-        return settings
+    def build_excel_llm_settings(self) -> dict[str, Any] | None:
+        """Excel import may ask the AI service for help; without one it goes on without it."""
+        return self.effective_llm_settings() if self.bundle else None
 
-    def effective_llm_settings(self) -> dict[str, Any]:
-        if not self.bundle or not self.show_model_settings:
-            return dict(self.runtime.app_config.get("llm", {}) or {})
-        return merge_llm_settings(self.runtime.app_config.get("llm", {}), self.bundle.config.llm)
+    def effective_llm_settings(self) -> dict[str, Any] | None:
+        """The AI service the REDCap module (or an administrator) set; None when there is none.
+
+        Same as the new interface (``services.ai``): never the release's own or the project
+        file's settings, so the classic window cannot send patient text anywhere else.
+        """
+        from services.ai import resolve_ai
+
+        settings = resolve_ai(self.runtime).settings
+        return dict(settings) if settings is not None else None
 
     def add_documents(self) -> None:
         from PySide6.QtWidgets import QFileDialog, QListWidgetItem
@@ -2573,8 +2560,14 @@ class WorkspacePage:
             )
             return
 
+        llm_settings = self.effective_llm_settings()
+        if llm_settings is None:
+            from services.ai import NOT_CONFIGURED_TEXT
+
+            self.show_warning(tr("run_patient_queue", self.language), NOT_CONFIGURED_TEXT)
+            return
         current_config = build_scoped_project_config(self.bundle, self.selected_form_names, self.selected_field_names)
-        current_config.llm = self.effective_llm_settings()
+        current_config.llm = llm_settings
         from services.central_rules import use_central_rules
 
         use_central_rules(current_config, self.runtime)

@@ -11,7 +11,7 @@ from helpers import  load_json
 from document_parser import load_file
 from typing import Any, Literal, TypeAlias
 from pathlib import Path
-from llm_provider import create_provider, merge_llm_settings
+from llm_provider import create_provider
 from tc_guard import strip_tc_numbers
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -571,14 +571,11 @@ def _call_llm_with_metadata(
     schema: dict[str, Any] | None = None,
     ignored_providers: list[str] | None = None,
 ) -> ModelCallResult:
-    app_settings = load_json("app_config.json")
     output_schema = schema if schema is not None else ModelExtractionResponse.model_json_schema()
-    if (config.llm or {}).get("managed_by") == "ai_service":
-        # A whole service from the REDCap module or an administrator: nothing of the app's
-        # built-in default (headers, routing, keys) may be mixed in.
-        llm_settings = dict(config.llm)
-    else:
-        llm_settings = merge_llm_settings(app_settings.get("llm", {}), config.llm)
+    # The app sets config.llm from services.ai (the module's service or an administrator's);
+    # run from the command line, it is the project file's own. Nothing built into the
+    # release is mixed in, so patient text cannot reach a server nobody chose.
+    llm_settings = dict(config.llm or {})
     llm_settings = _settings_with_ignored_providers(llm_settings, ignored_providers)
     provider = create_provider(llm_settings)
     response = provider.generate(messages, output_schema, llm_settings)

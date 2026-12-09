@@ -746,7 +746,7 @@ class GuiDataEntryPageTests(unittest.TestCase):
         self.assertEqual(payload["selection_rule"], "latest")
         self.assertNotIn("max_candidates", payload)
 
-    def test_build_data_entry_ai_config_uses_release_llm_and_scopes_fields(self) -> None:
+    def test_build_data_entry_ai_config_uses_the_module_service_and_scopes_fields(self) -> None:
         project_config = ProjectConfig(
             project_name="Demo",
             project_id="17",
@@ -770,7 +770,25 @@ class GuiDataEntryPageTests(unittest.TestCase):
             field_overrides={},
         )
         bundle = SimpleNamespace(config=project_config)
+        settings = AppSettings()
+        settings.redcap.selected_project_id = "17"
+        settings.redcap.saved_project_tokens = [
+            RedcapProjectToken(
+                api_url="https://redcap.example/api/",
+                project_id="17",
+                project_name="Demo",
+                token_secret_name="redcap_api_token_17",
+                ai_service={
+                    "configured": True,
+                    "source": "system",
+                    "protocol": "openai_compatible",
+                    "base_url": "http://10.0.0.5:8000/v1",
+                    "model": "qwen3-32b",
+                },
+            )
+        ]
         runtime = SimpleNamespace(
+            # An older release's built-in default and the project file's own settings are ignored.
             app_config={
                 "llm": {
                     "provider": "llm_gateway",
@@ -779,7 +797,7 @@ class GuiDataEntryPageTests(unittest.TestCase):
                 },
                 "release": {"profile": "user"},
             },
-            settings=AppSettings(),
+            settings=settings,
         )
 
         scoped = build_data_entry_ai_config(
@@ -798,7 +816,8 @@ class GuiDataEntryPageTests(unittest.TestCase):
             ["secilen_ek_alan"],
         )
         self.assertEqual(len(project_config.append_fields), 2)
-        self.assertEqual(scoped.llm["provider"], "llm_gateway")
+        self.assertEqual(scoped.llm["managed_by"], "ai_service")
+        self.assertEqual(scoped.llm["base_url"], "http://10.0.0.5:8000/v1")
         self.assertEqual(scoped.form_overrides["hasta_bilgileri"]["selection_rule"], "latest")
         self.assertEqual(scoped.field_overrides["hasta_ad"]["max_candidates"], 1)
 

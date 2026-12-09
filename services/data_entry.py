@@ -15,8 +15,6 @@ from typing import Any, Callable
 
 from data_entry_form_model import DESCRIPTION_EDITOR, READONLY_EDITOR
 from gui.i18n import tr
-from llm_provider import merge_llm_settings
-from release_profile import show_model_settings
 from services.ai import NOT_CONFIGURED_TEXT, resolve_ai
 from services.central_rules import use_central_rules
 from services.errors import ServiceError
@@ -473,14 +471,12 @@ def build_data_entry_ai_config(
 def effective_data_entry_llm_settings(runtime: Any, bundle: WorkspaceBundle) -> dict[str, Any]:
     """Provider settings of the AI service in use (see ``services.ai``); refused when AI is off.
 
-    The project file's own AI settings count only with the app's built-in default, in
-    developer mode, as in the classic window.
+    The project file's own AI settings are not used: they may still name a server an older
+    release wrote there.
     """
     resolved = resolve_ai(runtime)
     if resolved.settings is None:
         raise ServiceError(NOT_CONFIGURED_TEXT, code="ai_not_configured")
-    if resolved.source == "app" and show_model_settings(runtime.app_config):
-        return merge_llm_settings(resolved.settings, bundle.config.llm)
     return dict(resolved.settings)
 
 

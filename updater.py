@@ -263,19 +263,15 @@ def stage_update_and_restart(archive_path: Path) -> None:
         append_update_log(stage_log, f"Launcher process started with pid={process.pid}")
         return
 
-    script_path = archive_path.parent / "apply_update.sh"
-    script_path.write_text(
-        build_posix_apply_update_script(
-            archive_path=archive_path,
-            app_root=app_root,
-            executable=executable,
-            parent_pid=os.getpid(),
-        ),
-        encoding="utf-8",
+    script_path = write_posix_update_script(
+        archive_path=archive_path,
+        app_root=app_root,
+        executable=executable,
+        parent_pid=os.getpid(),
     )
-    script_path.chmod(0o700)
     logging.info("Starting update apply script: %s", script_path)
-    subprocess.Popen(["/bin/sh", str(script_path)], close_fds=True)
+    # Its own session: closing a terminal the app was started from must not cut the update short.
+    subprocess.Popen(["/bin/sh", str(script_path)], close_fds=True, start_new_session=True)
 
 
 def write_windows_stage_log(
@@ -434,7 +430,30 @@ def repair_macos_portable_and_relaunch(root: Path) -> Path:
     return app_bundle
 
 
+def write_posix_update_script(*, archive_path: Path, app_root: Path, executable: Path, parent_pid: int) -> Path:
+    script_path = archive_path.parent / "apply_update.sh"
+    script_path.write_text(
+        build_posix_apply_update_script(
+            archive_path=archive_path,
+            app_root=app_root,
+            executable=executable,
+            parent_pid=parent_pid,
+        ),
+        encoding="utf-8",
+    )
+    script_path.chmod(0o700)
+    return script_path
+
+
 def build_posix_apply_update_script(*, archive_path: Path, app_root: Path, executable: Path, parent_pid: int) -> str:
+    """The macOS (posix) update: swap the app folder, carry the data folder across, or undo.
+
+    The portable data folder (records, unsent changes, the REDCap token) lives inside the app
+    folder. It only ever moves by rename within the app's own parent folder: the old version
+    is renamed to ``<app>.old``, the new one put in its place, then the data folder renamed
+    into it. If any step fails, the old version (with its data) is put back. An earlier
+    backup that still holds data, left by an update that was cut off, is kept, not deleted.
+    """
     archive = shlex.quote(str(archive_path))
     root = shlex.quote(str(app_root))
     exe = shlex.quote(str(executable))
@@ -448,6 +467,10 @@ def build_posix_apply_update_script(*, archive_path: Path, app_root: Path, execu
         EXECUTABLE={exe}
         PARENT_PID={int(parent_pid)}
         LOG={log}
+        DATA_NAME=.llm_extractor_data
+        BACKUP_ROOT="$APP_ROOT.old"
+        EXTRACT_DIR=""
+        STAGE="starting"
 
         exec >> "$LOG" 2>&1
         echo "Starting update apply at $(date)"
@@ -455,6 +478,72 @@ def build_posix_apply_update_script(*, archive_path: Path, app_root: Path, execu
         echo "EXECUTABLE=$EXECUTABLE"
         echo "ARCHIVE=$ARCHIVE"
 
+        restore_previous() {{
+          if [ ! -d "$BACKUP_ROOT" ]; then
+            echo "Nothing was moved; the previous version is in place"
+            return 0
+          fi
+          if [ -e "$APP_ROOT" ]; then
+            if [ -e "$APP_ROOT/$DATA_NAME" ] && [ ! -e "$BACKUP_ROOT/$DATA_NAME" ]; then
+              echo "The new version already holds the data; keeping it"
+              return 0
+            fi
+            rm -rf "$APP_ROOT"
+          fi
+          mv "$BACKUP_ROOT" "$APP_ROOT"
+          echo "Previous version restored"
+        }}
+
+        relaunch() {{
+          APP_BUNDLE="$(find "$APP_ROOT" -maxdepth 1 -name '*.app' -type d 2>/dev/null | head -n 1)"
+          NEW_EXECUTABLE=""
+          if [ -n "$APP_BUNDLE" ] && [ -d "$APP_BUNDLE/Contents/MacOS" ]; then
+            NEW_EXECUTABLE="$APP_BUNDLE/Contents/MacOS/LLMExtractor"
+            if [ ! -x "$NEW_EXECUTABLE" ]; then
+              NEW_EXECUTABLE="$(find "$APP_BUNDLE/Contents/MacOS" -maxdepth 1 -type f -perm -111 | head -n 1 || true)"
+            fi
+          fi
+          if [ -n "$APP_BUNDLE" ] && command -v open >/dev/null 2>&1; then
+            echo "Opening $APP_BUNDLE"
+            if open -n "$APP_BUNDLE"; then
+              echo "Relaunch requested with open"
+              return 0
+            fi
+            echo "open failed; trying the executable"
+          fi
+          if [ -n "$NEW_EXECUTABLE" ] && [ -x "$NEW_EXECUTABLE" ]; then
+            echo "Opening executable fallback $NEW_EXECUTABLE"
+            nohup "$NEW_EXECUTABLE" >/dev/null 2>&1 &
+          elif [ -x "$EXECUTABLE" ]; then
+            echo "Opening original executable fallback"
+            nohup "$EXECUTABLE" >/dev/null 2>&1 &
+          fi
+        }}
+
+        finish() {{
+          STATUS=$?
+          set +e
+          trap - EXIT
+          if [ "$STAGE" != "done" ]; then
+            echo "Update failed while $STAGE (exit status $STATUS)"
+            restore_previous || echo "Could not restore the previous version; it is in $BACKUP_ROOT"
+          fi
+          if [ -n "$EXTRACT_DIR" ]; then
+            rm -rf "$EXTRACT_DIR"
+          fi
+          relaunch
+          echo "Update apply finished at $(date)"
+          if [ -d "$APP_ROOT/$DATA_NAME" ]; then
+            cp "$LOG" "$APP_ROOT/$DATA_NAME/apply_update.log"
+          fi
+          exit "$STATUS"
+        }}
+        trap finish EXIT
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+
+        STAGE="waiting for the app to quit"
         i=0
         while kill -0 "$PARENT_PID" 2>/dev/null && [ "$i" -lt 120 ]; do
           sleep 0.5
@@ -462,66 +551,53 @@ def build_posix_apply_update_script(*, archive_path: Path, app_root: Path, execu
         done
         echo "Parent wait finished after $i iterations"
 
-        EXTRACT_DIR="$(mktemp -d /tmp/llm_extractor_update.XXXXXX)"
+        STAGE="unpacking the update"
+        EXTRACT_DIR="$(mktemp -d "${{TMPDIR:-/tmp}}/llm_extractor_update.XXXXXX")"
         echo "Extracting to $EXTRACT_DIR"
         unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
         CHILDREN="$(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 1 ! -name __MACOSX)"
         CHILD_COUNT="$(printf "%s\\n" "$CHILDREN" | sed '/^$/d' | wc -l | tr -d ' ')"
-        if [ "$CHILD_COUNT" = "1" ]; then
+        if [ "$CHILD_COUNT" = "1" ] && [ -d "$CHILDREN" ]; then
           SOURCE_ROOT="$CHILDREN"
         else
           SOURCE_ROOT="$EXTRACT_DIR"
         fi
         echo "SOURCE_ROOT=$SOURCE_ROOT"
-
-        PRESERVE_ROOT="$(mktemp -d /tmp/llm_extractor_preserve.XXXXXX)"
-        if [ -d "$APP_ROOT/.llm_extractor_data" ]; then
-          echo "Preserving portable data"
-          mv "$APP_ROOT/.llm_extractor_data" "$PRESERVE_ROOT/.llm_extractor_data"
+        if [ -z "$(find "$SOURCE_ROOT" -maxdepth 1 -name '*.app' -type d | head -n 1)" ]; then
+          echo "The update holds no app; leaving the current version in place"
+          exit 1
+        fi
+        if [ -e "$SOURCE_ROOT/$DATA_NAME" ]; then
+          rm -rf "$SOURCE_ROOT/$DATA_NAME"
         fi
 
-        BACKUP_ROOT="$APP_ROOT.old"
-        rm -rf "$BACKUP_ROOT"
-        if [ -e "$APP_ROOT" ]; then
-          echo "Moving current app root to backup"
-          mv "$APP_ROOT" "$BACKUP_ROOT"
+        STAGE="setting aside an earlier backup"
+        if [ -e "$BACKUP_ROOT" ]; then
+          if [ -e "$BACKUP_ROOT/$DATA_NAME" ]; then
+            KEPT_ROOT="$BACKUP_ROOT-$(date +%Y%m%d-%H%M%S)"
+            echo "An earlier backup holds data; keeping it as $KEPT_ROOT"
+            mv "$BACKUP_ROOT" "$KEPT_ROOT"
+          else
+            rm -rf "$BACKUP_ROOT"
+          fi
         fi
-        mkdir -p "$(dirname "$APP_ROOT")"
+
+        STAGE="moving the current version aside"
+        echo "Moving current app root to backup"
+        mv "$APP_ROOT" "$BACKUP_ROOT"
+
+        STAGE="installing the update"
         echo "Installing update"
         mv "$SOURCE_ROOT" "$APP_ROOT"
-        if [ -d "$PRESERVE_ROOT/.llm_extractor_data" ] && [ ! -d "$APP_ROOT/.llm_extractor_data" ]; then
-          echo "Restoring portable data"
-          mv "$PRESERVE_ROOT/.llm_extractor_data" "$APP_ROOT/.llm_extractor_data"
-        fi
-        rm -rf "$BACKUP_ROOT"
 
-        APP_BUNDLE="$(find "$APP_ROOT" -maxdepth 1 -name '*.app' -type d | head -n 1)"
-        NEW_EXECUTABLE=""
-        if [ -n "$APP_BUNDLE" ] && [ -d "$APP_BUNDLE/Contents/MacOS" ]; then
-          NEW_EXECUTABLE="$APP_BUNDLE/Contents/MacOS/LLMExtractor"
-          if [ ! -x "$NEW_EXECUTABLE" ]; then
-            NEW_EXECUTABLE="$(find "$APP_BUNDLE/Contents/MacOS" -maxdepth 1 -type f -perm -111 | head -n 1 || true)"
-          fi
+        STAGE="moving the data into the new version"
+        if [ -e "$BACKUP_ROOT/$DATA_NAME" ]; then
+          echo "Moving portable data into the new version"
+          mv "$BACKUP_ROOT/$DATA_NAME" "$APP_ROOT/$DATA_NAME"
         fi
-        if [ -n "$APP_BUNDLE" ] && command -v open >/dev/null 2>&1; then
-          echo "Opening $APP_BUNDLE"
-          if open -n "$APP_BUNDLE"; then
-            echo "Relaunch requested with open"
-            echo "Update apply finished at $(date)"
-            exit 0
-          else
-            OPEN_STATUS=$?
-            echo "open failed with status $OPEN_STATUS; trying executable fallback"
-          fi
-        fi
-        if [ -n "$NEW_EXECUTABLE" ] && [ -x "$NEW_EXECUTABLE" ]; then
-          echo "Opening executable fallback $NEW_EXECUTABLE"
-          nohup "$NEW_EXECUTABLE" >/dev/null 2>&1 &
-        elif [ -x "$EXECUTABLE" ]; then
-          echo "Opening original executable fallback"
-          nohup "$EXECUTABLE" >/dev/null 2>&1 &
-        fi
-        echo "Update apply finished at $(date)"
+        STAGE="done"
+        echo "Update installed"
+        rm -rf "$BACKUP_ROOT" || echo "Could not remove the backup $BACKUP_ROOT"
         """
     ).strip()
 

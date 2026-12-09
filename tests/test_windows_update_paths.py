@@ -17,6 +17,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path, PureWindowsPath
+from unittest.mock import patch
 
 from updater import (
     WINDOWS_APP_ROOT_ENV,
@@ -62,6 +63,15 @@ class UpdateScriptTextTests(unittest.TestCase):
         env = windows_update_environment(PureWindowsPath("C:/Users") / TURKISH_FOLDER)
         self.assertEqual(env[WINDOWS_APP_ROOT_ENV], str(PureWindowsPath("C:/Users") / TURKISH_FOLDER))
         self.assertIn("PATH", {key.upper() for key in env})
+
+    def test_powershell_7s_module_path_is_not_handed_on(self) -> None:
+        with patch.dict(os.environ, {"PSModulePath": r"C:\Program Files\PowerShell\7\Modules"}):
+            env = windows_update_environment(PureWindowsPath("C:/App"))
+        self.assertNotIn("PSMODULEPATH", {key.upper() for key in env})
+
+    def test_the_exit_code_is_logged(self) -> None:
+        # "... %EXIT_CODE%>> log" would take a one-digit code as a handle number.
+        self.assertIn('>> "%LOG%" echo %DATE% %TIME% PowerShell exited with %EXIT_CODE%', build_windows_update_launcher_script())
 
 
 @unittest.skipUnless(os.name == "nt", "applies a real update with cmd.exe and Windows PowerShell")

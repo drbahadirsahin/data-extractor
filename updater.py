@@ -327,7 +327,13 @@ def write_windows_update_files(
 
 
 def windows_update_environment(app_root: Path) -> dict[str, str]:
-    env = dict(os.environ)
+    """The update's environment: the app folder, and no PowerShell 7 module path.
+
+    Started from a PowerShell 7 window (or anything it launched), the app would hand its
+    PSModulePath to Windows PowerShell 5.1, which then loads PowerShell 7's Expand-Archive
+    and cannot unpack the update. Without the variable it uses its own modules.
+    """
+    env = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
     env[WINDOWS_APP_ROOT_ENV] = str(app_root)
     return env
 
@@ -537,7 +543,7 @@ def build_windows_update_launcher_script() -> str:
         echo PS_EXE=%PS_EXE%>> "%LOG%"
         "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" >> "%LOG%" 2>&1
         set "EXIT_CODE=%ERRORLEVEL%"
-        echo %DATE% %TIME% PowerShell exited with %EXIT_CODE%>> "%LOG%"
+        >> "%LOG%" echo %DATE% %TIME% PowerShell exited with %EXIT_CODE%
         set "DATA_DIR=%APP_ROOT%\\.llm_extractor_data"
         if defined APP_ROOT if exist "%DATA_DIR%" copy /Y "%LOG%" "%DATA_DIR%\\apply_update_launcher.log" >nul 2>nul
         exit /b %EXIT_CODE%
@@ -574,10 +580,10 @@ def build_windows_apply_update_script(*, archive_path: Path, app_root: Path, exe
         function Write-UpdateLog($Message) {{
             $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
             $line = "$stamp $Message"
-            Add-Content -LiteralPath $TempLog -Value $line
+            Add-Content -LiteralPath $TempLog -Value $line -Encoding UTF8
             try {{
                 Ensure-LogTarget
-                Add-Content -LiteralPath $PersistentLog -Value $line
+                Add-Content -LiteralPath $PersistentLog -Value $line -Encoding UTF8
             }} catch {{
             }}
         }}

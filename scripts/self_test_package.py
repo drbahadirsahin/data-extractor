@@ -22,6 +22,13 @@ import zipfile
 from pathlib import Path
 
 TIMEOUT_SECONDS = 240
+# Unpacked under a folder named like a Turkish user's (C:\\Users\\Gülşen\\...), so a package
+# that cannot start from such a path fails here rather than on users' computers.
+UNPACK_FOLDER = "Kullanıcı Gülşen İĞÜŞÖÇ ığüşöç"
+
+
+def powershell_literal(value: object) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
 
 
 def find_archive(dist_dir: Path) -> Path:
@@ -47,7 +54,7 @@ def unpack(archive: Path, target: Path) -> None:
                 str(powershell),
                 "-NoProfile",
                 "-Command",
-                f"Expand-Archive -LiteralPath '{archive}' -DestinationPath '{target}' -Force",
+                f"Expand-Archive -LiteralPath {powershell_literal(archive)} -DestinationPath {powershell_literal(target)} -Force",
             ],
             check=True,
             env=env,
@@ -98,6 +105,10 @@ def run_self_test(executable: Path, out_dir: Path) -> tuple[int | None, dict | N
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        # Windows CI pipes are cp1252; the paths printed here have Turkish letters.
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dist-dir", default="dist")
     parser.add_argument("--out", default="self-test")
@@ -107,8 +118,10 @@ def main() -> int:
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="llm_extractor_package_", ignore_cleanup_errors=True) as temp:
-        unpack(archive, Path(temp))
-        executable = find_executable(Path(temp))
+        target = Path(temp) / UNPACK_FOLDER
+        target.mkdir()
+        unpack(archive, target)
+        executable = find_executable(target)
         print(f"Self-testing {archive.name}: {executable.relative_to(temp)}")
         exit_code, result = run_self_test(executable, out_dir)
 

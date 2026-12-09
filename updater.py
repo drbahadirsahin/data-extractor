@@ -224,23 +224,11 @@ def stage_update_and_restart(archive_path: Path) -> None:
     app_root = current_app_root()
     executable = current_executable()
     if os.name == "nt":
-        script_path = archive_path.parent / "apply_update.ps1"
-        launcher_path = archive_path.parent / "apply_update.cmd"
-        script_path.write_text(
-            build_windows_apply_update_script(
-                archive_path=archive_path,
-                app_root=app_root,
-                executable=executable,
-                parent_pid=os.getpid(),
-            ),
-            encoding="utf-8",
-        )
-        launcher_path.write_text(
-            build_windows_update_launcher_script(
-                script_path=script_path,
-                app_root=app_root,
-            ),
-            encoding="utf-8",
+        script_path, launcher_path = write_windows_update_files(
+            archive_path=archive_path,
+            app_root=app_root,
+            executable=executable,
+            parent_pid=os.getpid(),
         )
         stage_log = write_windows_stage_log(
             app_root=app_root,
@@ -262,6 +250,7 @@ def stage_update_and_restart(archive_path: Path) -> None:
                 launcher_command,
                 close_fds=True,
                 cwd=tempfile.gettempdir(),
+                env=windows_update_environment(app_root),
                 creationflags=creationflags,
                 startupinfo=startupinfo,
                 stdin=subprocess.DEVNULL,
@@ -305,6 +294,47 @@ def write_windows_stage_log(
     append_update_log(log_path, f"PS_SCRIPT={script_path}")
     append_update_log(log_path, f"CMD_LAUNCHER={launcher_path}")
     return log_path
+
+
+WINDOWS_APP_ROOT_ENV = "LLM_EXTRACTOR_UPDATE_APP_ROOT"
+
+
+def write_windows_update_files(
+    *, archive_path: Path, app_root: Path, executable: Path, parent_pid: int
+) -> tuple[Path, Path]:
+    """Write the update script and its launcher next to the downloaded archive.
+
+    The app folder is often under a user folder with Turkish letters (C:\\Users\\Gülşen\\...).
+    Windows PowerShell 5.1 reads a script without a byte order mark in the system code page,
+    so the script is written as UTF-8 with one. cmd.exe reads a batch file in the console code
+    page, so the launcher holds no paths at all: it finds the script next to itself and the
+    app folder in an environment variable (``windows_update_environment``), which Windows
+    passes as Unicode.
+    """
+    script_path = archive_path.parent / "apply_update.ps1"
+    launcher_path = archive_path.parent / "apply_update.cmd"
+    script_path.write_text(
+        build_windows_apply_update_script(
+            archive_path=archive_path,
+            app_root=app_root,
+            executable=executable,
+            parent_pid=parent_pid,
+        ),
+        encoding="utf-8-sig",
+    )
+    launcher_path.write_text(build_windows_update_launcher_script(), encoding="ascii")
+    return script_path, launcher_path
+
+
+def windows_update_environment(app_root: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    env[WINDOWS_APP_ROOT_ENV] = str(app_root)
+    return env
+
+
+def powershell_literal(value: str) -> str:
+    """A PowerShell single-quoted string: taken as written, no $ or backtick expansion."""
+    return "'" + str(value).replace("'", "''") + "'"
 
 
 def windows_update_launcher_command(launcher_path: Path) -> list[str]:
@@ -490,13 +520,14 @@ def build_posix_apply_update_script(*, archive_path: Path, app_root: Path, execu
     ).strip()
 
 
-def build_windows_update_launcher_script(*, script_path: Path, app_root: Path) -> str:
+def build_windows_update_launcher_script() -> str:
+    """The cmd.exe launcher. ASCII only: paths come from %~dp0 and the environment."""
     return textwrap.dedent(
         f"""
         @echo off
         setlocal
-        set "APP_ROOT={str(app_root)}"
-        set "PS_SCRIPT={str(script_path)}"
+        set "APP_ROOT=%{WINDOWS_APP_ROOT_ENV}%"
+        set "PS_SCRIPT=%~dp0apply_update.ps1"
         set "LOG=%~dp0apply_update_launcher.log"
         echo %DATE% %TIME% Starting Windows update launcher>> "%LOG%"
         echo APP_ROOT=%APP_ROOT%>> "%LOG%"
@@ -508,7 +539,7 @@ def build_windows_update_launcher_script(*, script_path: Path, app_root: Path) -
         set "EXIT_CODE=%ERRORLEVEL%"
         echo %DATE% %TIME% PowerShell exited with %EXIT_CODE%>> "%LOG%"
         set "DATA_DIR=%APP_ROOT%\\.llm_extractor_data"
-        if exist "%DATA_DIR%" copy /Y "%LOG%" "%DATA_DIR%\\apply_update_launcher.log" >nul 2>nul
+        if defined APP_ROOT if exist "%DATA_DIR%" copy /Y "%LOG%" "%DATA_DIR%\\apply_update_launcher.log" >nul 2>nul
         exit /b %EXIT_CODE%
         """
     ).strip()
@@ -518,9 +549,9 @@ def build_windows_apply_update_script(*, archive_path: Path, app_root: Path, exe
     return textwrap.dedent(
         f"""
         $ErrorActionPreference = "Stop"
-        $Archive = {str(archive_path)!r}
-        $AppRoot = {str(app_root)!r}
-        $Executable = {str(executable)!r}
+        $Archive = {powershell_literal(str(archive_path))}
+        $AppRoot = {powershell_literal(str(app_root))}
+        $Executable = {powershell_literal(str(executable))}
         $ParentPid = {int(parent_pid)}
         $TempLog = Join-Path (Split-Path -Parent $Archive) "apply_update.log"
         $OldDataDir = Join-Path $AppRoot ".llm_extractor_data"

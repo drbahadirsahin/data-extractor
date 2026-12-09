@@ -264,10 +264,7 @@ class ReleaseProfileUpdaterTests(unittest.TestCase):
         self.assertIn("Restored backup after failed update", script)
 
     def test_windows_update_launcher_writes_temp_diagnostics_then_copies_back(self):
-        script = build_windows_update_launcher_script(
-            script_path=Path("C:/Temp/apply_update.ps1"),
-            app_root=Path("C:/fld/LLMExtractor-0.1.1-early.14-windows-x64"),
-        )
+        script = build_windows_update_launcher_script()
 
         self.assertIn('set "LOG=%~dp0apply_update_launcher.log"', script)
         self.assertIn("apply_update_launcher.log", script)

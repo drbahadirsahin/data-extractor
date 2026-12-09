@@ -53,7 +53,8 @@ def result_path(argv: list[str]) -> Path:
 
 def use_throwaway_home() -> Path:
     """Point the app at an empty data folder before anything reads or writes one."""
-    home = Path(tempfile.mkdtemp(prefix="llm_extractor_self_test_"))
+    # Turkish letters in the name, as in many users' folders, which hold the data folder.
+    home = Path(tempfile.mkdtemp(prefix="llm_extractor_öz_sınama_"))
     os.environ[HOME_ENV] = str(home)
     return home
 

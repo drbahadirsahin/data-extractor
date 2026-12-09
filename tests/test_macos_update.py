@@ -169,6 +169,18 @@ class PosixUpdateTests(unittest.TestCase):
         self.assert_previous_version_back()
         self.assertEqual(self.moves(), [])
 
+    def test_a_failure_before_anything_moved_leaves_an_earlier_backup_alone(self) -> None:
+        # An earlier backup is not this update's: a failure must not swap it in over the app.
+        (self.backup / DATA).mkdir(parents=True)
+        (self.backup / DATA / "secrets.json").write_text('{"token": "earlier"}', encoding="utf-8")
+        self.archive.write_bytes(b"not a zip")
+        done = self.run_update()
+        self.assertNotEqual(done.returncode, 0, self.log())
+        self.assertTrue((self.app_root / "old.txt").exists(), self.log())
+        self.assert_data_intact()
+        self.assertEqual((self.backup / DATA / "secrets.json").read_text(encoding="utf-8"), '{"token": "earlier"}')
+        self.assertEqual(self.moves(), [])
+
     def test_an_earlier_backup_holding_data_is_kept_not_deleted(self) -> None:
         # Left by an update that was cut off (power loss) after moving the old version aside.
         (self.backup / DATA).mkdir(parents=True)

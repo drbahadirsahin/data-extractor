@@ -76,53 +76,111 @@ class UpdateScriptTextTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "applies a real update with cmd.exe and Windows PowerShell")
 class WindowsUpdateInTurkishFolderTests(unittest.TestCase):
-    def test_an_update_replaces_the_app_and_keeps_its_data(self) -> None:
-        temp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, temp, True)
-        tool = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "hostname.exe"
+    """The real update script, run as the app runs it; the user's temp folder is the test's own."""
 
-        app_root = temp / TURKISH_FOLDER / "LLMExtractor-1.0-windows-x64"
-        (app_root / ".llm_extractor_data").mkdir(parents=True)
-        shutil.copy2(tool, app_root / "LLMExtractor.exe")
-        (app_root / ".llm_extractor_portable").write_text("portable\n", encoding="utf-8")
-        (app_root / "old.txt").write_text("eski", encoding="utf-8")
-        (app_root / ".llm_extractor_data" / "keep.txt").write_text("hasta verisi ığüşöç", encoding="utf-8")
+    DATA = ".llm_extractor_data"
 
-        downloads = temp / "İndirilenler ğüş"
-        downloads.mkdir()
-        archive = downloads / "update.zip"
-        with zipfile.ZipFile(archive, "w") as bundle:
-            bundle.write(tool, "LLMExtractor-1.1-windows-x64/LLMExtractor.exe")
+    def setUp(self) -> None:
+        self.temp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.temp, True)
+        self.tool = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "hostname.exe"
+        self.app_root = self.temp / TURKISH_FOLDER / "LLMExtractor-1.0-windows-x64"
+        self.backup = self.app_root.with_name(self.app_root.name + ".old")
+        (self.app_root / self.DATA).mkdir(parents=True)
+        shutil.copy2(self.tool, self.app_root / "LLMExtractor.exe")
+        (self.app_root / ".llm_extractor_portable").write_text("portable\n", encoding="utf-8")
+        (self.app_root / "old.txt").write_text("eski", encoding="utf-8")
+        (self.app_root / self.DATA / "keep.txt").write_text("hasta verisi ığüşöç", encoding="utf-8")
+        self.downloads = self.temp / "İndirilenler ğüş"
+        self.downloads.mkdir()
+        self.archive = self.downloads / "update.zip"
+        self.user_temp = self.temp / "Geçici ğüş"
+        self.user_temp.mkdir()
+
+    def make_update(self, *, with_app: bool = True) -> None:
+        with zipfile.ZipFile(self.archive, "w") as bundle:
+            if with_app:
+                bundle.write(self.tool, "LLMExtractor-1.1-windows-x64/LLMExtractor.exe")
             bundle.writestr("LLMExtractor-1.1-windows-x64/.llm_extractor_portable", "portable\n")
             bundle.writestr("LLMExtractor-1.1-windows-x64/new.txt", "yeni")
 
+    def run_update(self) -> subprocess.CompletedProcess:
         finished = subprocess.Popen(["cmd.exe", "/d", "/c", "exit 0"])
         finished.wait()  # stands in for the app, which has quit by the time the update applies
         _script, launcher = write_windows_update_files(
-            archive_path=archive,
-            app_root=app_root,
-            executable=app_root / "LLMExtractor.exe",
+            archive_path=self.archive,
+            app_root=self.app_root,
+            executable=self.app_root / "LLMExtractor.exe",
             parent_pid=finished.pid,
         )
-        done = subprocess.run(
+        env = windows_update_environment(self.app_root)
+        env["TEMP"] = env["TMP"] = str(self.user_temp)
+        return subprocess.run(
             windows_update_launcher_command(launcher),
-            env=windows_update_environment(app_root),
+            env=env,
             cwd=tempfile.gettempdir(),
             capture_output=True,
             timeout=300,
         )
 
-        logs = "\n".join(
+    def logs(self) -> str:
+        return "\n".join(
             f"--- {path.name}\n{path.read_text(encoding='utf-8', errors='replace')}"
-            for path in (downloads / "apply_update_launcher.log", downloads / "apply_update.log")
+            for path in (self.downloads / "apply_update_launcher.log", self.downloads / "apply_update.log")
             if path.exists()
         )
+
+    def assert_data_intact(self) -> None:
+        self.assertEqual((self.app_root / self.DATA / "keep.txt").read_text(encoding="utf-8"), "hasta verisi ığüşöç", self.logs())
+
+    def assert_no_copies_left_in_temp(self) -> None:
+        left = [str(path.relative_to(self.user_temp)) for path in self.user_temp.rglob("*") if path.name in ("keep.txt", "LLMExtractor.exe", self.DATA)]
+        self.assertEqual(left, [], self.logs())
+
+    def assert_previous_version_in_place(self) -> None:
+        self.assertTrue((self.app_root / "old.txt").exists(), self.logs())
+        self.assertFalse((self.app_root / "new.txt").exists(), self.logs())
+        self.assert_data_intact()
+        self.assert_no_copies_left_in_temp()
+
+    def test_an_update_replaces_the_app_and_keeps_its_data(self) -> None:
+        self.make_update()
+        done = self.run_update()
+        logs = self.logs()
         self.assertEqual(done.returncode, 0, logs)
-        self.assertEqual((app_root / "new.txt").read_text(encoding="utf-8"), "yeni", logs)
-        self.assertFalse((app_root / "old.txt").exists(), logs)
-        self.assertEqual((app_root / ".llm_extractor_data" / "keep.txt").read_text(encoding="utf-8"), "hasta verisi ığüşöç")
-        self.assertTrue((app_root / ".llm_extractor_data" / "apply_update_launcher.log").exists(), logs)
-        self.assertFalse(app_root.with_name(app_root.name + ".old").exists(), logs)
+        self.assertEqual((self.app_root / "new.txt").read_text(encoding="utf-8"), "yeni", logs)
+        self.assertFalse((self.app_root / "old.txt").exists(), logs)
+        self.assert_data_intact()
+        self.assertTrue((self.app_root / self.DATA / "apply_update_launcher.log").exists(), logs)
+        self.assertFalse(self.backup.exists(), logs)
+        self.assert_no_copies_left_in_temp()
+
+    def test_an_update_without_the_app_is_refused(self) -> None:
+        self.make_update(with_app=False)
+        done = self.run_update()
+        self.assertNotEqual(done.returncode, 0, self.logs())
+        self.assert_previous_version_in_place()
+        self.assertFalse(self.backup.exists(), self.logs())
+
+    def test_a_failure_before_anything_moved_leaves_an_earlier_backup_alone(self) -> None:
+        (self.backup / self.DATA).mkdir(parents=True)
+        (self.backup / self.DATA / "keep.txt").write_text("önceki", encoding="utf-8")
+        self.archive.write_bytes(b"not a zip")
+        done = self.run_update()
+        self.assertNotEqual(done.returncode, 0, self.logs())
+        self.assert_previous_version_in_place()
+        self.assertEqual((self.backup / self.DATA / "keep.txt").read_text(encoding="utf-8"), "önceki", self.logs())
+
+    def test_an_earlier_backup_holding_data_is_kept_not_deleted(self) -> None:
+        (self.backup / self.DATA).mkdir(parents=True)
+        (self.backup / self.DATA / "keep.txt").write_text("önceki", encoding="utf-8")
+        self.make_update()
+        done = self.run_update()
+        self.assertEqual(done.returncode, 0, self.logs())
+        self.assert_data_intact()
+        kept = [path for path in self.app_root.parent.iterdir() if path.name.startswith(self.backup.name + "-")]
+        self.assertEqual(len(kept), 1, self.logs())
+        self.assertEqual((kept[0] / self.DATA / "keep.txt").read_text(encoding="utf-8"), "önceki")
 
 
 if __name__ == "__main__":

@@ -452,7 +452,8 @@ def build_posix_apply_update_script(*, archive_path: Path, app_root: Path, execu
     folder. It only ever moves by rename within the app's own parent folder: the old version
     is renamed to ``<app>.old``, the new one put in its place, then the data folder renamed
     into it. If any step fails, the old version (with its data) is put back. An earlier
-    backup that still holds data, left by an update that was cut off, is kept, not deleted.
+    backup is never put back in its place; one that still holds data, left by an update that
+    was cut off, is kept under a dated name, not deleted.
     """
     archive = shlex.quote(str(archive_path))
     root = shlex.quote(str(app_root))
@@ -470,6 +471,7 @@ def build_posix_apply_update_script(*, archive_path: Path, app_root: Path, execu
         DATA_NAME=.llm_extractor_data
         BACKUP_ROOT="$APP_ROOT.old"
         EXTRACT_DIR=""
+        MOVED_ASIDE=0
         STAGE="starting"
 
         exec >> "$LOG" 2>&1
@@ -479,7 +481,8 @@ def build_posix_apply_update_script(*, archive_path: Path, app_root: Path, execu
         echo "ARCHIVE=$ARCHIVE"
 
         restore_previous() {{
-          if [ ! -d "$BACKUP_ROOT" ]; then
+          # Only this update's own backup: an earlier one is never swapped in over the app.
+          if [ "$MOVED_ASIDE" != "1" ] || [ ! -d "$BACKUP_ROOT" ]; then
             echo "Nothing was moved; the previous version is in place"
             return 0
           fi
@@ -585,6 +588,7 @@ def build_posix_apply_update_script(*, archive_path: Path, app_root: Path, execu
         STAGE="moving the current version aside"
         echo "Moving current app root to backup"
         mv "$APP_ROOT" "$BACKUP_ROOT"
+        MOVED_ASIDE=1
 
         STAGE="installing the update"
         echo "Installing update"
@@ -640,6 +644,14 @@ def build_windows_apply_update_script(*, archive_path: Path, app_root: Path, exe
         $PersistentLog = Join-Path $OldDataDir "apply_update.log"
         $BackupRoot = "$AppRoot.old"
         $script:PersistentLoggingEnabled = $true
+        # Set once this update has its own copy of the app in $BackupRoot: only that is ever
+        # put back. An earlier backup is not this update's and must not replace the app.
+        $script:BackupMade = $false
+        # False from removing the app folder until the data folder is back in place.
+        $script:DataInPlace = $true
+        $ExtractDir = $null
+        $PreserveRoot = $null
+        $PreservedDataDir = $null
 
         function Ensure-LogTarget {{
             if (-not $script:PersistentLoggingEnabled) {{
@@ -706,15 +718,32 @@ def build_windows_apply_update_script(*, archive_path: Path, app_root: Path, exe
         }}
 
         function Restore-BackupIfPresent {{
-            if (-not (Test-Path -LiteralPath $BackupRoot)) {{
+            if (-not $script:BackupMade -or -not (Test-Path -LiteralPath $BackupRoot)) {{
+                Write-UpdateLog "Nothing was moved; the previous version is in place"
                 return
             }}
             if (Test-Path -LiteralPath $AppRoot) {{
                 Remove-Item -LiteralPath $AppRoot -Recurse -Force
             }}
             Move-Item -LiteralPath $BackupRoot -Destination $AppRoot
+            $script:DataInPlace = $true
             $script:PersistentLoggingEnabled = $true
             Write-UpdateLog "Restored backup after failed update"
+        }}
+
+        # The unpacked update and the copy of the data folder sit in the user's temp folder;
+        # the copy holds records and the REDCap token, so it goes as soon as it is not needed.
+        function Remove-TempCopies {{
+            foreach ($Folder in @($PreserveRoot, $ExtractDir)) {{
+                if ($Folder -and (Test-Path -LiteralPath $Folder)) {{
+                    try {{
+                        Remove-Item -LiteralPath $Folder -Recurse -Force
+                        Write-UpdateLog "Removed temporary copy $($Folder)"
+                    }} catch {{
+                        Write-UpdateLog "Could not remove temporary copy $($Folder): $($_.Exception.Message)"
+                    }}
+                }}
+            }}
         }}
 
         try {{
@@ -744,6 +773,9 @@ def build_windows_apply_update_script(*, archive_path: Path, app_root: Path, exe
                 $SourceRoot = $ExtractDir
             }}
             Write-UpdateLog "SOURCE_ROOT=$SourceRoot"
+            if ($null -eq (Get-ChildItem -LiteralPath $SourceRoot -Filter "*.exe" | Select-Object -First 1)) {{
+                throw "The update holds no app; leaving the current version in place."
+            }}
 
             $ParentRoot = Split-Path -Parent $AppRoot
             $PreserveRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
@@ -756,14 +788,24 @@ def build_windows_apply_update_script(*, archive_path: Path, app_root: Path, exe
             }}
 
             if (Test-Path -LiteralPath $BackupRoot) {{
-                Invoke-WithRetry "Remove previous backup" {{
-                    Remove-Item -LiteralPath $BackupRoot -Recurse -Force
+                if (Test-Path -LiteralPath (Join-Path $BackupRoot ".llm_extractor_data")) {{
+                    # Possibly the only copy of the data, from an update that was cut off.
+                    $KeptRoot = "$BackupRoot-" + (Get-Date -Format "yyyyMMdd-HHmmss")
+                    Invoke-WithRetry "Keep an earlier backup holding data as $KeptRoot" {{
+                        Move-Item -LiteralPath $BackupRoot -Destination $KeptRoot
+                    }}
+                }} else {{
+                    Invoke-WithRetry "Remove previous backup" {{
+                        Remove-Item -LiteralPath $BackupRoot -Recurse -Force
+                    }}
                 }}
             }}
             if (Test-Path -LiteralPath $AppRoot) {{
                 Invoke-WithRetry "Copy current app root to backup" {{
                     Copy-DirectoryChildren $AppRoot $BackupRoot
                 }}
+                $script:BackupMade = $true
+                $script:DataInPlace = $false
                 Invoke-WithRetry "Remove current app root" {{
                     Remove-AppRoot
                 }}
@@ -784,6 +826,7 @@ def build_windows_apply_update_script(*, archive_path: Path, app_root: Path, exe
                     Copy-Item -LiteralPath $PreservedDataDir -Destination $NewDataDir -Recurse -Force
                 }}
             }}
+            $script:DataInPlace = $true
             $OldDataDir = $NewDataDir
             $PersistentLog = Join-Path $OldDataDir "apply_update.log"
             $script:PersistentLoggingEnabled = $true
@@ -812,6 +855,7 @@ def build_windows_apply_update_script(*, archive_path: Path, app_root: Path, exe
                     Write-UpdateLog "Backup removal skipped: $($_.Exception.Message)"
                 }}
             }}
+            Remove-TempCopies
             Write-UpdateLog "Update apply finished"
         }} catch {{
             Write-UpdateLog "Update apply failed: $($_.Exception.Message)"
@@ -819,6 +863,19 @@ def build_windows_apply_update_script(*, archive_path: Path, app_root: Path, exe
                 Restore-BackupIfPresent
             }} catch {{
                 Write-UpdateLog "Backup restore failed: $($_.Exception.Message)"
+            }}
+            if ($script:DataInPlace) {{
+                Remove-TempCopies
+            }} else {{
+                Write-UpdateLog "A copy of the data folder is kept in $($PreserveRoot)"
+            }}
+            if (Test-Path -LiteralPath $Executable) {{
+                try {{
+                    Write-UpdateLog "Starting the previous version again"
+                    Start-Process -FilePath $Executable -WorkingDirectory $AppRoot
+                }} catch {{
+                    Write-UpdateLog "Could not start the previous version: $($_.Exception.Message)"
+                }}
             }}
             throw
         }}

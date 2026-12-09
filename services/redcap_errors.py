@@ -43,6 +43,16 @@ def explain_import_error(raw: Any) -> dict[str, str]:
             "Değiştirdiğiniz alanlardan bazıları REDCap projesinde artık yok; formlar sunucuda değişmiş olabilir. "
             "Ayarlar > REDCap bağlantısı bölümünden “Form tanımlarını yenile”yi kullanın.",
         )
+    elif "secondary unique field" in low:
+        # The project's second unique field (often the hospital's patient number) already holds
+        # this value in another record; the same patient may have been entered twice.
+        named = re.search(r'i\.e\.\s*"+([A-Za-z0-9_]+)"+', detail)
+        field = f" ({named.group(1)})" if named else ""
+        reason, message = (
+            "duplicate",
+            f"Bu kayda girilen hasta numarası{field} REDCap'te başka bir kayıtta zaten var; bu alanda aynı değer iki kayıtta olamaz. "
+            "Aynı hasta iki kez girilmiş olabilir: numarayı kontrol edin ya da hastanın diğer kaydını kullanın.",
+        )
     elif "lock" in low:
         reason, message = ("locked", "Form REDCap'te kilitli. Kilit açılmadan değiştirilemez.")
     elif "privilege" in low or "permission" in low or "http 403" in whole:
@@ -58,7 +68,7 @@ def explain_import_error(raw: Any) -> dict[str, str]:
     elif "repeat" in low:
         reason, message = (
             "repeat",
-            "Tekrarlanan form ya da olay bilgisi REDCap'in beklediğiyle uyuşmuyor. Form tanımlarını yenileyip tekrar deneyin.",
+            "Tekrarlanan form ya da olay bilgisi REDCap'in beklediğiyle uyuşmuyor. Kayıtları eşitleyin (form tanımları da yenilenir) ve tekrar gönderin.",
         )
     elif "could not be validated" in low or "not a valid" in low or "invalid" in low or "out of range" in low:
         reason, message = (

@@ -521,6 +521,82 @@ class DataEntryStore:
                 self._upsert_record_sync_state(db, project_id=project_id, record=record, dirty=False)
         return undone
 
+    def move_changes_to_instance(
+        self,
+        project_id: str,
+        record: str,
+        event_id: str,
+        change_ids: Iterable[int],
+        *,
+        repeat_instrument: str,
+        instance: str,
+    ) -> int:
+        """Re-file queued edits made without a repeat instance into one instance.
+
+        Used when a form turns out to repeat (its definition changed in REDCap after the edit
+        was made): REDCap refuses data of a repeating form without an instance. The edited
+        values move with them, and the unrepeated place gets back what it held before.
+        Returns the number of edits moved.
+        """
+        project_id, record, event_id = str(project_id), str(record), normalize_key_part(event_id)
+        repeat_instrument, instance = normalize_key_part(repeat_instrument), normalize_key_part(instance)
+        ids = [int(item) for item in change_ids]
+        if not ids or not instance:
+            return 0
+        marks = ",".join("?" for _ in ids)
+        now = utc_now()
+        with self.connect() as db:
+            changes = db.execute(
+                f"""
+                SELECT id, field_name, old_value FROM pending_changes
+                WHERE project_id = ? AND record = ? AND event_id = ? AND status = 'queued'
+                  AND repeat_instrument = '' AND instance = '' AND id IN ({marks})
+                ORDER BY created_at, id
+                """,
+                (project_id, record, event_id, *ids),
+            ).fetchall()
+            first_of_field: dict[str, Any] = {}
+            for change in changes:
+                first_of_field.setdefault(change["field_name"], change)
+            where = "project_id = ? AND event_id = ? AND record = ? AND field_name = ? AND repeat_instrument = ? AND instance = ?"
+            for field_name, first in first_of_field.items():
+                plain = (project_id, event_id, record, field_name, "", "")
+                target = (project_id, event_id, record, field_name, repeat_instrument, instance)
+                edited = db.execute(f"SELECT value, dag_unique_name FROM redcap_data_values WHERE {where}", plain).fetchone()
+                existing = db.execute(f"SELECT value FROM redcap_data_values WHERE {where}", target).fetchone()
+                if edited is not None:
+                    db.execute(
+                        """
+                        INSERT INTO redcap_data_values(
+                            project_id, event_id, record, field_name, value, repeat_instrument, instance,
+                            dag_unique_name, local_updated_at, source, dirty
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', 1)
+                        ON CONFLICT(project_id, event_id, record, field_name, repeat_instrument, instance)
+                        DO UPDATE SET value = excluded.value, local_updated_at = excluded.local_updated_at, source = 'local', dirty = 1
+                        """,
+                        (project_id, event_id, record, field_name, edited["value"], repeat_instrument, instance, edited["dag_unique_name"], now),
+                    )
+                # The unrepeated place gets back its value from before the first edit.
+                if first["old_value"] is None:
+                    db.execute(f"DELETE FROM redcap_data_values WHERE {where}", plain)
+                else:
+                    db.execute(
+                        f"UPDATE redcap_data_values SET value = ?, dirty = 0, source = 'remote' WHERE {where}", (first["old_value"], *plain)
+                    )
+                # Undoing the edits now ends at what the instance held before (nothing, if new).
+                db.execute(
+                    "UPDATE pending_changes SET old_value = ? WHERE id = ?",
+                    (existing["value"] if existing is not None else None, first["id"]),
+                )
+            moved = [change["id"] for change in changes]
+            if moved:
+                db.execute(
+                    f"UPDATE pending_changes SET repeat_instrument = ?, instance = ? WHERE id IN ({','.join('?' for _ in moved)})",
+                    (repeat_instrument, instance, *moved),
+                )
+        return len(changes)
+
     def upsert_remote_values(self, values: Iterable[RedcapDataValue]) -> None:
         synced_at = utc_now()
         with self.connect() as db:

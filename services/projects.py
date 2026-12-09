@@ -459,7 +459,7 @@ class ProjectService:
         redcap.selected_project_name = project.project_name
         redcap.selected_project_token_secret_name = project.token_secret_name
 
-    def refresh_metadata(self) -> dict[str, int]:
+    def refresh_metadata(self) -> dict[str, Any]:
         """Download the active project's form definitions again, after a change in REDCap."""
         project = self.require_current()
         token = self.token(project)

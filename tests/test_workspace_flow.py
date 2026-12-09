@@ -60,14 +60,15 @@ class RefreshProjectMetadataTests(unittest.TestCase):
         self.config = self.root / "project_config_17.json"
         self.config.write_text(json.dumps(blank, ensure_ascii=False), encoding="utf-8")
 
-    def refresh(self, dictionary: str, *, events=None):
+    def refresh(self, dictionary: str, *, events=None, repeating=None):
         with (
             patch("workspace_flow.RedcapClient.export_metadata_csv", return_value=dictionary),
             patch("workspace_flow.RedcapClient.export_instruments", return_value={"demo": "Demografi", "lab": "Laboratuvar"}),
             patch("workspace_flow.RedcapClient.export_event_labels", side_effect=events or RuntimeError("classic project")),
-            patch("workspace_flow.RedcapClient.export_repeating_forms", return_value=["lab"]),
-            patch("workspace_flow.RedcapClient.export_repeating_form_event_map", return_value={}),
-            patch("workspace_flow.RedcapClient.export_repeating_events", return_value=[]),
+            patch(
+                "workspace_flow.RedcapClient._post_form",
+                side_effect=repeating or (lambda payload: "event_name,form_name,custom_form_label\n,lab,\n"),
+            ),
             patch("workspace_flow.RedcapClient.export_form_event_mapping", return_value={}),
         ):
             return refresh_project_metadata(self.config, api_url="https://redcap.example/api/", api_token="secret")
@@ -76,7 +77,7 @@ class RefreshProjectMetadataTests(unittest.TestCase):
         new = api_dictionary(
             ("record_id", "demo", "text", "Kayıt"), ("age", "demo", "text", "Yaş"), ("psa", "lab", "text", "PSA")
         )
-        self.assertEqual(self.refresh(new), {"forms": 2, "fields": 3})
+        self.assertEqual(self.refresh(new), {"forms": 2, "fields": 3, "repeatError": None})
         self.assertEqual((self.root / "dictionary.csv").read_text(encoding="utf-8"), new)
         payload = json.loads(self.config.read_text(encoding="utf-8"))
         self.assertEqual(payload["form_labels"], {"demo": "Demografi", "lab": "Laboratuvar"})
@@ -88,6 +89,15 @@ class RefreshProjectMetadataTests(unittest.TestCase):
         self.assertEqual(payload["dictionary_legend"]["choices"], "select_choices_or_calculations")
         self.assertEqual(load_workspace_bundle(self.config, data_entry=True).field_names_for_form("lab"), ["psa"])
         self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["dictionary.csv", "project_config_17.json"])
+
+    def test_a_refused_repeat_list_is_reported_and_the_old_one_kept(self) -> None:
+        payload = json.loads(self.config.read_text(encoding="utf-8"))
+        payload["repeating_forms"] = ["demo"]
+        self.config.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        refused = lambda payload: '{"error": "You do not have permissions to use the API"}'  # noqa: E731
+        result = self.refresh(self.old_dictionary, repeating=refused)
+        self.assertEqual(result["repeatError"], "You do not have permissions to use the API")
+        self.assertEqual(json.loads(self.config.read_text(encoding="utf-8"))["repeating_forms"], ["demo"])
 
     def test_an_unreadable_answer_changes_nothing(self) -> None:
         before = self.config.read_text(encoding="utf-8")

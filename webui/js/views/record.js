@@ -404,11 +404,13 @@ function SendFailure({ tree }) {
   const s = useStore();
   const e = tree.sendError;
   if (!e || !tree.pending || tree.provisional) return null;
-  return html`<div class="notice danger send-failure">${icon("alert")}
-    <div class="txt"><strong>Bu kayıttaki ${tree.pending} değişiklik REDCap'e gönderilemedi.</strong>
+  // "moved": edits refused for lack of a repeat instance were put into a new form instance.
+  const moved = e.reason === "moved";
+  return html`<div class=${"notice send-failure " + (moved ? "warn" : "danger")}>${icon("alert")}
+    <div class="txt"><strong>${moved ? `Bu kayıttaki ${tree.pending} değişiklik gönderilmeden önce kontrol edilmeli.` : `Bu kayıttaki ${tree.pending} değişiklik REDCap'e gönderilemedi.`}</strong>
       <span> ${e.message}</span>
       ${e.detail && html`<details><summary>REDCap'in yanıtı</summary><code>${e.detail}</code></details>`}</div>
-    <button class="btn sm" disabled=${!!s.busy} onClick=${() => retrySend(tree)}>Tekrar gönder</button>
+    <button class="btn sm" disabled=${!!s.busy} onClick=${() => retrySend(tree)}>${moved ? "Gönder" : "Tekrar gönder"}</button>
     <button class="btn sm" disabled=${!!s.busy} onClick=${() => discardChanges(tree)}>Değişiklikleri geri al</button>
   </div>`;
 }

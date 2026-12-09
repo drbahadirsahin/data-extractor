@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 import json
+import logging
 from pathlib import Path
 import sys
 from typing import Any
@@ -153,7 +154,7 @@ def ensure_project_config(
     return config_path
 
 
-def refresh_project_metadata(config_path: str | Path, *, api_url: str, api_token: str) -> dict[str, int]:
+def refresh_project_metadata(config_path: str | Path, *, api_url: str, api_token: str) -> dict[str, Any]:
     """Download the project's form definitions again, after they changed in REDCap.
 
     Replaces the data dictionary and the form, event and repeat lists. What the user set in
@@ -185,24 +186,36 @@ def refresh_project_metadata(config_path: str | Path, *, api_url: str, api_token
     exports = {
         "form_labels": client.export_instruments,
         "event_labels": client.export_event_labels,
-        "repeating_forms": client.export_repeating_forms,
-        "repeating_form_event_map": client.export_repeating_form_event_map,
-        "repeating_events": client.export_repeating_events,
         "form_event_map": client.export_form_event_mapping,
     }
     for key, export in exports.items():
         try:
             value = export()
-        except Exception:  # noqa: BLE001 - a classic project has no events; keep what is there
+        except Exception as exc:  # noqa: BLE001 - a classic project has no events; keep what is there
+            logging.info("Project metadata: %s not refreshed (%s)", key, type(exc).__name__)
             continue
         payload[key] = dict(value) if isinstance(value, dict) else list(value)
+    # Which forms repeat decides how entered data is sent; a refused answer keeps the old
+    # lists and is reported, so the user is not left with forms that silently do not repeat.
+    repeat_error = None
+    try:
+        repeating = client.export_repeating_setup()
+    except Exception as exc:  # noqa: BLE001
+        repeat_error = str(exc).strip() or type(exc).__name__
+        logging.warning("Project metadata: repeating forms not refreshed (%s)", type(exc).__name__)
+    else:
+        payload.update({key: dict(value) if isinstance(value, dict) else list(value) for key, value in repeating.items()})
     payload["dictionary_legend"] = dict(legend)
 
     staged.replace(dictionary_path)
     written = config_path.with_name(config_path.name + ".new")
     written.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     written.replace(config_path)
-    return {"forms": len(grouped), "fields": sum(len(fields) for fields in grouped.values())}
+    return {
+        "forms": len(grouped),
+        "fields": sum(len(fields) for fields in grouped.values()),
+        "repeatError": repeat_error,
+    }
 
 
 def ensure_project_defaults_in_config(

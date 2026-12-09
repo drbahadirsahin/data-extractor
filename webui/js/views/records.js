@@ -39,7 +39,9 @@ export async function runSync() {
     // With several groups the server is visited once per group.
     const report = await api.sync((kind, done, total, name) => kind === "dag" && total > 1 && set({ syncing: { done, total, label: name } }));
     toast(`${report.checked} kayıt kontrol edildi, ${report.pulled} kayıt güncellendi.` + (report.conflicts ? ` ${report.conflicts} kayıtta çakışma var.` : "") +
-      (report.identityError ? ` Hasta kimliği dizini güncellenemedi: ${report.identityError}` : ""), report.conflicts || report.identityError ? "warn" : "ok");
+      (report.identityError ? ` Hasta kimliği dizini güncellenemedi: ${report.identityError}` : "") +
+      (report.metadataError ? ` Form tanımları yenilenemedi: ${report.metadataError}` : ""),
+      report.conflicts || report.identityError || report.metadataError ? "warn" : "ok");
     return report;
   } catch (err) {
     toast(errorText(err), "danger");

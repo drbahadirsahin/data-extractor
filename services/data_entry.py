@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from copy import deepcopy
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
@@ -319,6 +321,97 @@ def form_repeats_in_event(bundle: WorkspaceBundle, form_name: str, event_id: str
         events = {str(item) for item in configured.get(form_key) or []}
         return not events or event_key in events
     return form_key in {str(item) for item in bundle.config.repeating_forms or []}
+
+
+def unnumbered_repeat_changes(
+    pending: list[dict[str, Any]], bundle: WorkspaceBundle
+) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
+    """Queued edits without a repeat instance to a form that repeats where they were made.
+
+    They were made while this computer's form definitions were out of date (the form was made
+    repeating in REDCap later); REDCap refuses them. Grouped by (record, event, repeat
+    instrument), the instrument being "" when the whole event repeats.
+    """
+    form_of: dict[str, str] = {}
+    for form_name, fields in (bundle.grouped_fields or {}).items():
+        for field in fields or []:
+            name = str(getattr(field, "field_name", "") or "")
+            if name:
+                form_of[name] = str(form_name)
+        form_of[f"{form_name}_complete"] = str(form_name)
+    repeating_events = {str(item) for item in bundle.config.repeating_events or []}
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for change in pending:
+        if str(change.get("instance") or "") or str(change.get("repeat_instrument") or ""):
+            continue
+        field_name = str(change.get("field_name") or "")
+        form_name = form_of.get(field_name) or form_of.get(field_name.split("___", 1)[0])
+        if not form_name:
+            continue
+        event_id = str(change.get("event_id") or "")
+        if form_repeats_in_event(bundle, form_name, event_id):
+            instrument = form_name
+        elif event_id and event_id in repeating_events:
+            instrument = ""
+        else:
+            continue
+        groups.setdefault((str(change.get("record") or ""), event_id, instrument), []).append(change)
+    return groups
+
+
+def impossible_dates(pending: list[dict[str, Any]], bundle: WorkspaceBundle) -> list[str]:
+    """Labels and values of date fields whose queued value is no real date between 1800 and 2200.
+
+    REDCap checks only the shape of a date, so a year typed as 0232 would be stored as it is.
+    """
+    specs = {
+        str(getattr(field, "field_name", "")): field
+        for fields in (bundle.grouped_fields or {}).values()
+        for field in fields or []
+    }
+    latest: dict[tuple[str, str, str, str], str] = {}
+    for change in pending:
+        field_name = str(change.get("field_name") or "")
+        key = (str(change.get("event_id") or ""), str(change.get("repeat_instrument") or ""), str(change.get("instance") or ""), field_name)
+        latest[key] = str(change.get("new_value") or "")
+    found: list[str] = []
+    for (_event, _instrument, _instance, field_name), value in latest.items():
+        spec = specs.get(field_name)
+        validation = str(getattr(spec, "text_validation", "") or "").strip().lower()
+        if spec is None or not validation.startswith("date") or not value.strip():
+            continue
+        if not real_date(value.strip()[:10]):
+            label = str(getattr(spec, "field_label", "") or field_name).strip()
+            found.append(f"{label} ({value.strip()})")
+    return found
+
+
+def real_date(text: str) -> bool:
+    match = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", text)
+    if not match:
+        return False
+    year, month, day = (int(part) for part in match.groups())
+    if not 1800 <= year <= 2200:
+        return False
+    try:
+        date(year, month, day)
+    except ValueError:
+        return False
+    return True
+
+
+def next_free_instance(
+    rows: list[dict[str, Any]], pending: list[dict[str, Any]], *, event_id: str, repeat_instrument: str
+) -> int:
+    """The instance after every one this computer knows of, in synced values and in queued edits."""
+    used = [
+        numeric_instance(item.get("instance"))
+        for item in [*rows, *pending]
+        if str(item.get("event_id") or "") == str(event_id)
+        and str(item.get("repeat_instrument") or "") == str(repeat_instrument)
+        and str(item.get("instance") or "")
+    ]
+    return max(used or [0]) + 1
 
 
 def field_repeat_instrument_map_for_bundle(bundle: WorkspaceBundle | None) -> dict[str, str]:

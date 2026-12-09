@@ -196,6 +196,10 @@ class ServiceFixture(unittest.TestCase):
                 remote("2", "hasta_ad", "CD"),
             ]
         )
+        # Each sync downloads the form definitions again; here REDCap is not there to ask.
+        refresh = mock.patch.object(ProjectService, "refresh_metadata", return_value={"forms": 1, "fields": 1, "repeatError": None})
+        self.refresh_metadata = refresh.start()
+        self.addCleanup(refresh.stop)
         self.runtime = build_runtime(self.app_home, config_path)
         FakeRedcapClient.calls = []
         FakeRedcapClient.behaviors = []
@@ -342,6 +346,12 @@ class DataEntryServiceTests(ServiceFixture):
         self.assertEqual(dag["reason"], "dag")
         self.assertEqual(explain_import_error("REDCap API request failed: timed out")["reason"], "network")
         self.assertEqual(explain_import_error("something odd")["reason"], "other")
+        duplicate = explain_import_error(
+            '"5-1","patient_identifier","<value>","Duplicate value for the Secondary Unique Field (i.e. ""patient_identifier""). '
+            'This value cannot be imported because another record already has this same value for this field."'
+        )
+        self.assertEqual(duplicate["reason"], "duplicate")
+        self.assertIn("(patient_identifier)", duplicate["message"])
 
     def test_add_repeat_creates_an_editable_instance(self) -> None:
         added = self.service.add_repeat("1", "form", "", "lab")
@@ -390,6 +400,93 @@ def dag_context(active_unique):
         can_switch_data_access_group=True,
         available_data_access_groups=options,
     )
+
+
+class QuietSync:
+    """A record download that finds nothing new."""
+
+    def __init__(self, store, client):
+        pass
+
+    def sync_read_only(self):
+        return SimpleNamespace(manifest_records=0, pulled_records=[], conflict_records=[], values_updated=0)
+
+
+class FormDefinitionChangeTests(ServiceFixture):
+    """REDCap's form design changes after this computer downloaded it."""
+
+    def set_repeating(self, forms: list[str]) -> None:
+        path = self.app_home / "projects" / PROJECT_ID / f"project_config_{PROJECT_ID}.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["repeating_forms"] = forms
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        self.service.invalidate()
+
+    def lab_key(self, record: str, instance: str) -> str:
+        for event in self.service.record_tree(record)["events"]:
+            for inst in event["instances"]:
+                for form in inst["forms"]:
+                    for item in form["items"]:
+                        if form["name"] == "lab" and item["fi"] == instance:
+                            return item["key"]
+        raise AssertionError(f"lab {instance!r} not in record {record}")
+
+    def test_each_sync_downloads_the_form_definitions(self) -> None:
+        with mock.patch("services.data_entry_service.DataEntrySyncService", QuietSync):
+            self.assertIsNone(self.service.sync()["metadataError"])
+            self.assertEqual(self.refresh_metadata.call_count, 1)
+            self.refresh_metadata.return_value = {"forms": 2, "fields": 10, "repeatError": "You do not have permissions to use the API"}
+            self.assertIn("You do not have permissions", self.service.sync()["metadataError"])
+            self.refresh_metadata.side_effect = ServiceError("Form tanımları yenilenemedi: sunucuya ulaşılamadı.", code="metadata_refresh_failed")
+            result = self.service.sync()
+        self.assertIn("ulaşılamadı", result["metadataError"])
+        self.assertIn("lastSync", result, "the records were still synced")
+
+    def test_edits_made_before_a_form_turned_repeating_go_to_a_new_instance(self) -> None:
+        self.store.upsert_remote_values([remote("1", "psa", "4.2", repeat_instrument="lab", instance="1")])
+        self.set_repeating([])  # this computer's definitions are from before "lab" repeated
+        self.service.save_form("1", self.lab_key("1", ""), {"psa": "7.5"})
+        self.service.save_form("2", self.lab_key("2", ""), {"psa": "3"})
+        unnumbered = {(item["record"], item["repeat_instrument"], item["instance"]) for item in self.store.pending_changes(PROJECT_ID)}
+        self.assertEqual(unnumbered, {("1", "", ""), ("2", "", "")})
+
+        self.set_repeating(["lab"])  # the next sync brings the new definitions
+        tree = self.service.record_tree("1")
+        moved = {
+            (item["record"], item["field_name"], item["repeat_instrument"], item["instance"], item["new_value"])
+            for item in self.store.pending_changes(PROJECT_ID)
+        }
+        self.assertEqual(moved, {("1", "psa", "lab", "2", "7.5"), ("2", "psa", "lab", "1", "3")})
+        self.assertEqual((tree["sendError"]["reason"], tree["state"]), ("moved", "pending"))
+        self.assertIn("“Laboratuvar” formunun 2. kopyasına", tree["sendError"]["message"])
+        self.assertEqual(self.service.form("1", self.lab_key("1", "1"))["values"]["psa"], "4.2", "the server's instance is untouched")
+        self.assertEqual(self.service.form("1", self.lab_key("1", "2"))["values"]["psa"], "7.5")
+        self.assertFalse(any(row["instance"] == "" and row["field_name"] == "psa" and row["value"] for row in self.store.redcap_data_rows(PROJECT_ID)))
+
+        result = self.service.send()
+        rows = [row for call in FakeRedcapClient.calls for row in call]
+        self.assertEqual(result["failed"], [])
+        self.assertIn({"record_id": "1", "redcap_repeat_instrument": "lab", "redcap_repeat_instance": "2", "psa": "7.5"}, rows)
+        self.assertIn({"record_id": "2", "redcap_repeat_instrument": "lab", "redcap_repeat_instance": "1", "psa": "3"}, rows)
+        self.assertEqual(self.service.send_failures(), {})
+
+    def test_moved_edits_can_still_be_undone(self) -> None:
+        self.set_repeating([])
+        self.service.save_form("2", self.lab_key("2", ""), {"psa": "3"})
+        self.set_repeating(["lab"])
+        self.service.record_tree("2")
+        self.assertEqual(self.service.discard_changes("2"), {"discarded": 1})
+        self.assertEqual(self.store.pending_changes(PROJECT_ID), [])
+        self.assertFalse([row for row in self.store.redcap_data_rows(PROJECT_ID, "2") if row["field_name"] == "psa"])
+
+    def test_an_impossible_date_is_not_sent(self) -> None:
+        self.service.save_form("1", self.form_key("1", "hasta"), {"tani_tarihi": "0232-03-12"})
+        result = self.service.send()
+        self.assertEqual(FakeRedcapClient.calls, [])
+        self.assertEqual(result["failed"][0]["reason"], "value")
+        self.assertIn("Tanı tarihi (0232-03-12)", result["failed"][0]["message"])
+        self.service.save_form("1", self.form_key("1", "hasta"), {"tani_tarihi": "2025-03-12"})
+        self.assertEqual(self.service.send()["failed"], [])
 
 
 class FakeDagClient:
@@ -679,6 +776,10 @@ class MultiGroupTests(unittest.TestCase):
                 remote("3", "record_id", "3", dag_unique_name="c_grubu"),
             ]
         )
+        # Each sync downloads the form definitions again; here REDCap is not there to ask.
+        refresh = mock.patch.object(ProjectService, "refresh_metadata", return_value={"forms": 1, "fields": 1, "repeatError": None})
+        self.refresh_metadata = refresh.start()
+        self.addCleanup(refresh.stop)
         self.runtime = build_runtime(self.app_home, config_path)
         self.runtime.app_config = {"redcap_user_context": {"enabled": True}}
         apply_user_context_to_project_token(self.runtime.settings.redcap.saved_project_tokens[0], dag_context("a_grubu"))

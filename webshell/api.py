@@ -124,7 +124,7 @@ class WebApi:
         return self.session()
 
     @expose("refreshMetadata", kind="job")
-    def refresh_metadata(self, progress: Any = None, cancelled: Any = None) -> dict[str, int]:
+    def refresh_metadata(self, progress: Any = None, cancelled: Any = None) -> dict[str, Any]:
         """Download the active project's forms again after they changed in REDCap."""
         counts = self.projects.refresh_metadata()
         self.data.invalidate()

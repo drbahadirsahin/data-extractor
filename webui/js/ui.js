@@ -191,7 +191,9 @@ export function DateInput({ id, value, onChange, cls = "w-date", label }) {
   }, [stored]);
 
   const parsed = parseDate(text);
-  const bad = parsed === null && (touched || (stored !== "" && !ISO_DATE.test(stored)));
+  // A stored value that is no date, or an impossible one (a year typed as 0232), is flagged at once.
+  const storedBad = stored !== "" && (!ISO_DATE.test(stored) || parseDate(showDate(stored)) === null);
+  const bad = parsed === null && (touched || storedBad);
   const today = todayIso();
   const show = () => {
     if (!open) setView(monthOf(parsed || stored));
@@ -276,7 +278,7 @@ export function DateInput({ id, value, onChange, cls = "w-date", label }) {
         </div>
       </div>`}
     </div>
-    ${bad && html`<p class="err">${stored && !ISO_DATE.test(stored) && !touched ? `Kayıtlı değer tarih olarak tanınmadı. ${DATE_HELP}` : DATE_HELP}</p>`}`;
+    ${bad && html`<p class="err">${storedBad && !touched ? `Kayıtlı değer (${showDate(stored)}) geçerli bir tarih değil. ${DATE_HELP}` : DATE_HELP}</p>`}`;
 }
 
 // Date and time side by side; REDCap gets "YYYY-MM-DD HH:MM[:SS]" once both are there.

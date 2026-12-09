@@ -50,9 +50,12 @@ from services.data_entry import (
     data_entry_label_fields,
     data_entry_store_path,
     field_repeat_instrument_map_for_bundle,
+    impossible_dates,
+    next_free_instance,
     project_config_needs_server_metadata,
     project_record_id_field,
     repeat_context_options,
+    unnumbered_repeat_changes,
 )
 from services.errors import ServiceError
 from services.identity import (
@@ -254,7 +257,49 @@ class DataEntryService:
                 return self._bundle[1]
             bundle = self._load_bundle(project)
             self._bundle = (project.project_id, bundle)
+            try:
+                self._file_unnumbered_changes(project, bundle)
+            except Exception:  # noqa: BLE001 - the edits stay queued as they were
+                logging.exception("Moving unnumbered edits into a repeat instance failed")
             return bundle
+
+    def _file_unnumbered_changes(self, project: Any, bundle: WorkspaceBundle) -> None:
+        """Put queued edits that REDCap would refuse for lack of a repeat instance into a new
+        instance of their form (or event). They stay queued, so the user sees them there and
+        sends them; a new instance never overwrites one already on the server."""
+        pending = self.store.pending_changes(project.project_id)
+        groups = unnumbered_repeat_changes(pending, bundle)
+        if not groups:
+            return
+        failures = self.send_failures()
+        labels = bundle.config.form_labels or {}
+        for (record, event_id, instrument), changes in groups.items():
+            rows = self.store.redcap_data_rows(project.project_id, record)
+            mine = [item for item in pending if str(item.get("record")) == record]
+            instance = next_free_instance(rows, mine, event_id=event_id, repeat_instrument=instrument)
+            moved = self.store.move_changes_to_instance(
+                project.project_id, record, event_id, [int(item["id"]) for item in changes],
+                repeat_instrument=instrument, instance=str(instance),
+            )
+            if not moved:
+                continue
+            logging.info("Moved %s unnumbered edit(s) into repeat instance %s", moved, instance)
+            if instrument:
+                place = f"“{labels.get(instrument) or instrument}” formunun {instance}. kopyasına"
+            else:
+                event_label = (bundle.config.event_labels or {}).get(event_id) or event_id
+                place = f"“{event_label}” olayının {instance}. tekrarına"
+            failures[record] = {
+                "reason": "moved",
+                "message": (
+                    "Bu form REDCap'te tekrarlanan bir form; değişiklikleriniz tekrar numarası olmadan girildiği için "
+                    f"gönderilemedi. Değişiklikler {place} taşındı. Kontrol edip yeniden gönderin."
+                ),
+                "detail": "",
+                "at": datetime.now().astimezone().isoformat(timespec="minutes"),
+            }
+            self._models.pop(record, None)
+        self.store.cache_metadata(project.project_id, SEND_FAILURES_CACHE_KEY, failures)
 
     def _load_bundle(self, project: Any) -> WorkspaceBundle:
         for config_path in candidate_project_config_paths(self.runtime, project.project_id):
@@ -404,7 +449,8 @@ class DataEntryService:
     def _record_state(conflict: bool, pending: int, failure: dict[str, Any] | None) -> str:
         if conflict:
             return "conflict"
-        if pending and failure:
+        # "moved": refused edits were put into a new repeat instance and wait to be sent again.
+        if pending and failure and failure.get("reason") != "moved":
             return "failed"
         return "pending" if pending else "synced"
 
@@ -786,6 +832,17 @@ class DataEntryService:
             if record in conflicts:
                 skipped += len(changes)
                 continue
+            wrong_dates = impossible_dates(changes, bundle)
+            if wrong_dates:
+                failed.append(
+                    {
+                        "record": record,
+                        "reason": "value",
+                        "message": f"Şu tarihler geçerli değil: {'; '.join(wrong_dates)}. Formda düzeltip yeniden gönderin.",
+                        "detail": "",
+                    }
+                )
+                continue
             try:
                 model = self.record_model(record, dynamic_options=False)
                 rows, change_ids = build_redcap_import_rows_from_pending(
@@ -998,6 +1055,7 @@ class DataEntryService:
         project = self.projects.require_current()
         token = self.projects.token(project)
         config = load_data_entry_sync_config(self.runtime.app_config, api_url=project.api_url)
+        metadata_error = self._refresh_form_definitions()
         passes = self._sync_passes(project)
         names = {dag_option_id(option): dag_option_name(option) for option in dag_options(project)}
         totals = {"checked": 0, "pulled": 0, "conflicts": 0, "values": 0}
@@ -1024,7 +1082,21 @@ class DataEntryService:
         stamp = datetime.now().astimezone().isoformat(timespec="minutes")
         self.store.cache_metadata(project.project_id, LAST_SYNC_CACHE_KEY, {"at": stamp})
         self.invalidate()
-        return {**totals, "lastSync": stamp, "identityError": identity_error}
+        return {**totals, "lastSync": stamp, "identityError": identity_error, "metadataError": metadata_error}
+
+    def _refresh_form_definitions(self) -> str | None:
+        """Download the form definitions with each sync, so changes made in REDCap (a form that
+        now repeats, a new field) reach this computer. A failure does not stop the sync; it is
+        returned for the user."""
+        try:
+            result = self.projects.refresh_metadata()
+        except ServiceError as exc:
+            if exc.code == "config_not_managed":
+                return None  # a project file kept outside the app folder is updated by hand
+            return str(exc)
+        if result.get("repeatError"):
+            return f"Tekrarlanan formların listesi alınamadı ({result['repeatError']})."
+        return None
 
     def _sync_passes(self, project: Any) -> list[str | None]:
         """Groups to pull, one server pass each; ``None`` means the active group as it is."""

@@ -127,6 +127,23 @@ class RedcapClient:
             raise RedcapAPIError(extract_xml_error_message(stripped))
         return parse_instrument_response(stripped)
 
+    def export_repeating_setup(self) -> dict[str, Any]:
+        """Repeating forms, the events they repeat in, and whole repeating events, in one request."""
+        payload = {
+            "token": self.api_token,
+            "content": "repeatingFormsEvents",
+            "format": "csv",
+            "returnFormat": "json",
+        }
+        stripped = self._post_form(payload).strip()
+        if "<error>" in stripped.lower():
+            raise RedcapAPIError(extract_xml_error_message(stripped))
+        return {
+            "repeating_forms": parse_repeating_forms_response(stripped),
+            "repeating_form_event_map": parse_repeating_form_event_map_response(stripped),
+            "repeating_events": parse_repeating_events_response(stripped),
+        }
+
     def export_repeating_forms(self) -> list[str]:
         payload = {
             "token": self.api_token,
@@ -573,6 +590,10 @@ def parse_json_or_csv_list(response: str) -> list[dict[str, Any]]:
         if isinstance(raw, list):
             return [item for item in raw if isinstance(item, dict)]
         if isinstance(raw, dict):
+            # REDCap answers a refused request with {"error": "..."}; read as a row, it
+            # would look like an empty list (no repeating forms, no events).
+            if raw.get("error") not in {None, ""}:
+                raise RedcapAPIError(str(raw["error"]))
             return [raw]
         return []
     return [item for item in csv.DictReader(io.StringIO(stripped))]

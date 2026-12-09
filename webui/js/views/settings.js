@@ -136,7 +136,8 @@ function RedcapSettings() {
       const r = await api.refreshMetadata();
       set({ form: null });
       bump();
-      toast(`Form tanımları yenilendi: ${r.forms} form, ${r.fields} alan.`, "ok");
+      toast(`Form tanımları yenilendi: ${r.forms} form, ${r.fields} alan.` +
+        (r.repeatError ? ` Tekrarlanan formların listesi alınamadı (${r.repeatError}); eski liste kullanılıyor.` : ""), r.repeatError ? "warn" : "ok");
     } catch (err) { toast(errorText(err), "danger"); }
     setRefreshing(false);
   };

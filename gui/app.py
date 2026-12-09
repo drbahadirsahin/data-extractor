@@ -18,10 +18,14 @@ def launch_gui(argv: list[str] | None = None) -> int:
             "PySide6 is not installed. Install PySide6 to run the desktop GUI."
         ) from exc
 
+    argv = argv or sys.argv
+    from webshell import self_test
+
+    if self_test.requested(argv):
+        return run_self_test(argv)
     log_path = install_startup_logging()
     logging.info("Launching LLM Extractor")
     runtime = bootstrap_runtime()
-    argv = argv or sys.argv
     ui_mode = resolve_ui_mode(runtime.app_config, argv)
     health = None
     if ui_mode == "web":
@@ -68,6 +72,55 @@ def launch_gui(argv: list[str] | None = None) -> int:
     if health is not None:
         health.closed()
     return exit_code
+
+
+def run_self_test(argv: list[str]) -> int:
+    """Open the new interface on a throwaway data folder, check it came up, and quit.
+
+    Takes the same steps as a normal start (web engine flags, scheme, window, bridge) but
+    never falls back to the classic window: the point is to catch a package whose web
+    interface cannot start. See ``webshell.self_test``.
+    """
+    from webshell import self_test
+
+    output = self_test.result_path(argv)
+    home = self_test.use_throwaway_home()
+    try:
+        return _run_self_test(argv, output)
+    finally:
+        self_test.keep_log_and_clean_up(home, output)
+
+
+def _run_self_test(argv: list[str], output) -> int:
+    from PySide6.QtWidgets import QApplication
+
+    from webshell import self_test
+
+    install_startup_logging()
+    logging.info("Launching LLM Extractor self-test")
+    runtime = bootstrap_runtime()
+    version = app_version(runtime.app_config)
+    try:
+        from webshell.launch import prepare_web_engine
+
+        prepare_web_engine(runtime.app_config)
+    except Exception as exc:  # noqa: BLE001 - reported as the verdict
+        log_exception("Self-test: web engine could not be prepared", exc)
+        return self_test.report_failure(output, version, "engine", f"{type(exc).__name__}: {exc}")
+    app = QApplication(argv)
+    app.setApplicationName("LLM Extractor")
+    app.setApplicationVersion(version)
+    try:
+        from webshell.launch import create_web_window
+
+        window = create_web_window(runtime)
+    except Exception as exc:  # noqa: BLE001 - reported as the verdict
+        log_exception("Self-test: web window could not be created", exc)
+        return self_test.report_failure(output, version, "window", f"{type(exc).__name__}: {exc}")
+    set_main_window(app, window)
+    app._llm_extractor_self_test = self_test.attach(app, window, output, version)
+    window.show()
+    return app.exec()
 
 
 def open_web_window(app, runtime, health):

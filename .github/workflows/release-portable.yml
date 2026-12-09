@@ -1,11 +1,19 @@
 name: Build portable release
 
+# A pushed v* tag builds, self-tests and publishes a release; users' apps update to it.
+# Run by hand it only builds and self-tests (packages and self-test results are kept as
+# workflow artifacts for 7 days), unless "publish" is ticked.
 on:
   workflow_dispatch:
     inputs:
+      publish:
+        description: "Publish a GitHub Release (users' apps will update to it)"
+        required: false
+        default: false
+        type: boolean
       tag:
-        description: "Release tag, for example v0.1.0-early.1"
-        required: true
+        description: "Release tag when publishing, for example v0.3.0-early.1 (must match app_config.json)"
+        required: false
         type: string
   push:
     tags:
@@ -52,6 +60,20 @@ jobs:
       - name: Build portable package
         run: python scripts/build_portable.py
 
+      # Unpacks the package as the updater does and opens the new interface once; fails
+      # the build when the packaged web engine cannot start on this platform.
+      - name: Self-test the package
+        run: python scripts/self_test_package.py --dist-dir dist --out self-test
+
+      - name: Upload self-test result
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: self-test-${{ matrix.platform }}
+          path: self-test/
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Upload package artifact
         uses: actions/upload-artifact@v5
         with:
@@ -63,6 +85,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
+    if: github.event_name == 'push' || inputs.publish
     runs-on: ubuntu-latest
 
     steps:
@@ -71,11 +94,28 @@ jobs:
 
       - name: Set release tag
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "RELEASE_TAG=${{ inputs.tag }}" >> "$GITHUB_ENV"
+            echo "RELEASE_TAG=${INPUT_TAG}" >> "$GITHUB_ENV"
           else
             echo "RELEASE_TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          fi
+
+      # The update manifest takes its version from app_config.json; a tag that differs
+      # would publish a release users' apps never see as newer.
+      - name: Check the tag matches the app version
+        shell: bash
+        run: |
+          VERSION=$(python3 -c "import json; print(json.load(open('app_config.json', encoding='utf-8'))['release']['version'])")
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "::error::Publishing needs a tag, for example v$VERSION"
+            exit 1
+          fi
+          if [ "$RELEASE_TAG" != "v$VERSION" ]; then
+            echo "::error::Tag $RELEASE_TAG does not match app_config.json release.version $VERSION; bump the version or fix the tag."
+            exit 1
           fi
 
       - name: Download packages

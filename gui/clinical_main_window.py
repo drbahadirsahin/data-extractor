@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -46,6 +47,22 @@ CLINICAL_NAV_ICONS = {
 
 def clinical_asset_path(filename: str) -> str:
     return str(Path(__file__).with_name("assets") / filename)
+
+
+_CONTEXT_NOTIFIER_CLASS = None
+
+
+def make_context_notifier(parent: Any) -> Any:
+    """A QObject whose ``fetched(project_id, context)`` signal reaches the UI thread from a worker."""
+    global _CONTEXT_NOTIFIER_CLASS
+    if _CONTEXT_NOTIFIER_CLASS is None:
+        from PySide6.QtCore import QObject, Signal
+
+        class ContextNotifier(QObject):
+            fetched = Signal(str, object)
+
+        _CONTEXT_NOTIFIER_CLASS = ContextNotifier
+    return _CONTEXT_NOTIFIER_CLASS(parent)
 
 
 class ClinicalMainWindow:
@@ -206,6 +223,10 @@ class ClinicalMainWindow:
 
         self.refresh_connection_state()
         self.set_page("home")
+        self._context_notifier = make_context_notifier(self._window)
+        # Queued: the worker emits; the notifier's (UI) thread runs the update.
+        self._context_notifier.fetched.connect(self.apply_fetched_user_context, Qt.ConnectionType.QueuedConnection)
+        self.start_project_user_context_refresh()
 
     def build_global_context_bar(
         self,
@@ -423,12 +444,23 @@ class ClinicalMainWindow:
         project = project or current_redcap_project_token(self.runtime.settings)
         if project is None:
             return False
+        context = self.fetch_project_user_context(project)
+        if context is None:
+            return False
+        self.update_saved_project_user_context(project.project_id, context)
+        return True
+
+    def fetch_project_user_context(self, project: RedcapProjectToken) -> Any:
+        """The user's context from the REDCap module, or None (offline keeps the saved one).
+
+        Only reads: safe to call from a worker thread.
+        """
         token = self.runtime.secrets_store.get(project.token_secret_name)
         if not token:
-            return False
+            return None
         module_config = load_redcap_user_context_module_config(self.runtime.app_config)
         if not module_config.can_request:
-            return False
+            return None
         try:
             client = RedcapClient(api_url=project.api_url, api_token=token)
             context = client.get_external_module_user_context(
@@ -436,12 +468,33 @@ class ClinicalMainWindow:
                 action=module_config.action,
             )
         except Exception as exc:
-            logging.info("Project user context refresh failed: %s", exc)
-            return False
-        if not has_redcap_user_context_value(context):
-            return False
-        self.update_saved_project_user_context(project.project_id, context)
-        return True
+            logging.info("Project user context refresh failed: %s", type(exc).__name__)
+            return None
+        return context if has_redcap_user_context_value(context) else None
+
+    def start_project_user_context_refresh(self) -> None:
+        """Ask the module for the current project's context in the background, as the new
+        interface does on every start.
+
+        The context carries the user's DAG and rights and also the AI service and rules the
+        module sets. The classic window opens on its own where the new interface cannot, so
+        without this a computer that falls back right after an update would never learn them.
+        """
+        project = current_redcap_project_token(self.runtime.settings)
+        if project is None:
+            return
+        notifier = self._context_notifier
+
+        def work() -> None:
+            context = self.fetch_project_user_context(project)
+            if context is not None:
+                notifier.fetched.emit(str(project.project_id), context)
+
+        threading.Thread(target=work, name="classic-context-refresh", daemon=True).start()
+
+    def apply_fetched_user_context(self, project_id: str, context: Any) -> None:
+        self.update_saved_project_user_context(project_id, context)
+        self.refresh_connection_state()
 
     def update_saved_project_user_context(self, project_id: str, context: Any) -> None:
         updated = False

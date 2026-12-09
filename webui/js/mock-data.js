@@ -121,6 +121,7 @@ export const FORMS = {
   biyopsi: { label: "Klasik biyopsi", sections: [
     { title: "İşlem", fields: [
       F("biyopsi_tarihi", "Biyopsi tarihi", "date", { req: 1 }),
+      F("biyopsi_zamani", "İşlem başlangıcı", "datetime"),
       F("biyopsi_yolu", "Biyopsi yolu", "radio", { choices: ch("1, Transrektal|2, Transperineal") }),
       F("kor_sayisi", "Alınan kor sayısı", "integer", { w: "s" }),
       F("pozitif_kor", "Pozitif kor sayısı", "integer", { w: "s" }),

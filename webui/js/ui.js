@@ -1,6 +1,7 @@
 import { html, useState, useEffect, useRef } from "./lib.js";
 import { icon } from "./icons.js";
 import { openModal, closeModal } from "./store.js";
+import { ISO_DATE, MONTHS, WEEKDAYS, autoSeparate, monthGrid, monthOf, parseDate, parseTime, showDate, todayIso } from "./dates.js";
 
 // ---------- helpers ----------
 export const norm = (s) => String(s ?? "").toLocaleLowerCase("tr").trim();
@@ -156,6 +157,169 @@ export function Combo({ id, value, options, onChange, placeholder = "Seçin veya
         : html`<div class="combo-empty">“${q}” için sonuç yok</div>`}
     </div>`}
   </div>`;
+}
+
+// ---------- date fields ----------
+// The date is typed into the field ("14.03.2025", dots go in by themselves) and a calendar
+// opens below it on click. The calendar never takes the keyboard: typing goes on while it is
+// open, and it follows what is typed. REDCap gets "YYYY-MM-DD"; only a whole, real date (or
+// an emptied field) is passed on.
+const DATE_HELP = "Tarihi GG.AA.YYYY biçiminde yazın (ör. 14.03.2025) ya da takvimden seçin.";
+
+export function DateInput({ id, value, onChange, cls = "w-date", label }) {
+  const stored = String(value ?? "");
+  const [text, setText] = useState(showDate(stored));
+  const [open, setOpen] = useState(false);
+  const [touched, setTouched] = useState(false);
+  const [view, setView] = useState(() => monthOf(stored));
+  const box = useRef(null);
+  const input = useRef(null);
+  const cal = useRef(null);
+
+  // An opened calendar is scrolled fully into view (clear of the form's action bar).
+  useEffect(() => {
+    if (open) cal.current?.scrollIntoView({ block: "nearest" });
+  }, [open]);
+
+  // A value set from elsewhere (AI suggestion, undo, another record) replaces the text.
+  useEffect(() => {
+    if (parseDate(text) !== stored) {
+      setText(showDate(stored));
+      setTouched(false);
+      setView(monthOf(stored));
+    }
+  }, [stored]);
+
+  const parsed = parseDate(text);
+  const bad = parsed === null && (touched || (stored !== "" && !ISO_DATE.test(stored)));
+  const today = todayIso();
+  const show = () => {
+    if (!open) setView(monthOf(parsed || stored));
+    setOpen(true);
+  };
+  const pick = (iso) => {
+    setText(showDate(iso));
+    setTouched(false);
+    setOpen(false);
+    if (iso !== stored) onChange(iso);
+    input.current?.focus();
+  };
+  const onInput = (e) => {
+    let next = e.target.value;
+    if (e.inputType === "insertText" && e.target.selectionStart === next.length) next = autoSeparate(next, "date");
+    setText(next);
+    const iso = parseDate(next);
+    if (iso !== null) {
+      if (iso) setView(monthOf(iso));
+      if (iso !== stored) onChange(iso);
+    }
+  };
+  const onKey = (e) => {
+    if (e.key === "Escape" && open) {
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+    } else if (e.key === "ArrowDown" && !open) {
+      e.preventDefault();
+      show();
+    } else if (e.key === "Enter" && parsed !== null) {
+      e.preventDefault();
+      pick(parsed);
+    }
+  };
+  // Leaving the field (not for the calendar's own month and year lists) closes the calendar
+  // and tidies the text, or flags it when it is not a date.
+  const onFocusOut = (e) => {
+    if (box.current && box.current.contains(e.relatedTarget)) return;
+    setOpen(false);
+    if (parsed === null) setTouched(true);
+    else if (parsed) setText(showDate(parsed));
+  };
+  // Clicks in the calendar keep the cursor in the field; only the lists take focus. The
+  // calendar is for the mouse: Tab goes on to the next field, and typing covers the keyboard.
+  const keepFocus = (e) => {
+    if (!e.target.closest("select")) e.preventDefault();
+  };
+  const toMonth = (y, m) => {
+    setView({ y: m < 1 ? y - 1 : m > 12 ? y + 1 : y, m: m < 1 ? 12 : m > 12 ? 1 : m });
+  };
+  const thisYear = +today.slice(0, 4);
+  const years = [];
+  for (let y = Math.max(thisYear + 10, view.y); y >= Math.min(1900, view.y); y--) years.push(y);
+
+  return html`<div class=${"datef " + cls} ref=${box} onfocusout=${onFocusOut}>
+      <input id=${id} ref=${input} class="input" autocomplete="off" placeholder="GG.AA.YYYY" aria-label=${label}
+        aria-haspopup="dialog" aria-expanded=${open} aria-invalid=${bad ? "true" : "false"}
+        value=${text} onInput=${onInput} onClick=${show} onKeyDown=${onKey} />
+      <button type="button" class="datef-btn" tabindex="-1" aria-label="Takvimi aç"
+        onMouseDown=${(e) => { e.preventDefault(); input.current?.focus(); open ? setOpen(false) : show(); }}>${icon("calendar")}</button>
+      ${open && html`<div class="cal" ref=${cal} role="dialog" aria-label="Takvim" onMouseDown=${keepFocus}>
+        <div class="cal-head">
+          <button type="button" class="cal-nav" tabindex="-1" aria-label="Önceki ay" onClick=${() => toMonth(view.y, view.m - 1)}>${icon("chevLeft")}</button>
+          <select tabindex="-1" aria-label="Ay" value=${view.m} onChange=${(e) => { toMonth(view.y, +e.target.value); input.current?.focus(); }}>
+            ${MONTHS.map((name, i) => html`<option value=${i + 1}>${name}</option>`)}
+          </select>
+          <select tabindex="-1" aria-label="Yıl" value=${view.y} onChange=${(e) => { toMonth(+e.target.value, view.m); input.current?.focus(); }}>
+            ${years.map((y) => html`<option value=${y}>${y}</option>`)}
+          </select>
+          <button type="button" class="cal-nav" tabindex="-1" aria-label="Sonraki ay" onClick=${() => toMonth(view.y, view.m + 1)}>${icon("chevRight")}</button>
+        </div>
+        <div class="cal-grid">
+          ${WEEKDAYS.map((w) => html`<span class="cal-wd">${w}</span>`)}
+          ${monthGrid(view.y, view.m).map((c) => html`<button type="button" tabindex="-1"
+            class=${"cal-day" + (c.inMonth ? "" : " out") + (c.iso === parsed ? " on" : "") + (c.iso === today ? " today" : "")}
+            aria-pressed=${c.iso === parsed} aria-label=${showDate(c.iso)} onClick=${() => pick(c.iso)}>${c.day}</button>`)}
+        </div>
+        <div class="cal-foot">
+          <button type="button" class="btn sm ghost" tabindex="-1" onClick=${() => pick(today)}>Bugün</button>
+          ${(stored || text) && html`<button type="button" class="btn sm ghost" tabindex="-1" onClick=${() => pick("")}>Temizle</button>`}
+        </div>
+      </div>`}
+    </div>
+    ${bad && html`<p class="err">${stored && !ISO_DATE.test(stored) && !touched ? `Kayıtlı değer tarih olarak tanınmadı. ${DATE_HELP}` : DATE_HELP}</p>`}`;
+}
+
+// Date and time side by side; REDCap gets "YYYY-MM-DD HH:MM[:SS]" once both are there.
+export function DateTimeInput({ id, value, onChange, seconds = false }) {
+  const stored = String(value ?? "");
+  const split = (v) => {
+    const m = String(v || "").match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)$/);
+    return m ? { date: m[1], time: m[2] } : { date: "", time: "" };
+  };
+  const [date, setDate] = useState(split(stored).date);
+  const [time, setTime] = useState(split(stored).time);
+  const [touched, setTouched] = useState(false);
+  const join = (d, t) => (d && t ? `${d} ${t}` : d === "" && t === "" ? "" : null);
+
+  useEffect(() => {
+    if (join(date, parseTime(time, seconds)) !== stored) {
+      const parts = split(stored);
+      setDate(parts.date);
+      setTime(parts.time);
+      setTouched(false);
+    }
+  }, [stored]);
+
+  const emit = (d, t) => {
+    const next = join(d, parseTime(t, seconds));
+    if (next !== null && next !== stored) onChange(next);
+  };
+  const onTime = (e) => {
+    let next = e.target.value;
+    if (e.inputType === "insertText" && e.target.selectionStart === next.length) next = autoSeparate(next, "time", seconds);
+    setTime(next);
+    emit(date, next);
+  };
+  const t = parseTime(time, seconds);
+  const unreadable = stored !== "" && !split(stored).date;
+  const incomplete = touched && (t === null || (date && t === "") || (!date && t));
+  return html`<div class="dtf">
+      <${DateInput} id=${id} value=${date} onChange=${(d) => { setDate(d); emit(d, time); }} />
+      <input id=${id + "-time"} class="input w-time" autocomplete="off" aria-label="Saat" placeholder=${seconds ? "SS:DD:ss" : "SS:DD"}
+        value=${time} onInput=${onTime}
+        onBlur=${() => { setTouched(true); if (t) setTime(t); }} />
+    </div>
+    ${(unreadable || incomplete) && html`<p class="err">${unreadable ? `Kayıtlı değer (${stored}) tarih ve saat olarak tanınmadı. ` : ""}Tarihi ve saati birlikte girin (ör. 14.03.2025 ve ${seconds ? "09:30:00" : "09:30"}).</p>`}`;
 }
 
 // ---------- file drop zone ----------

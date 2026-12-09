@@ -2,7 +2,7 @@ import { html, useState, useEffect } from "../lib.js";
 import { icon, StatusIcon } from "../icons.js";
 import { api } from "../api.js";
 import { S, set, useStore, go, toast, bump, openModal, closeModal } from "../store.js";
-import { useLoad, hasVal, sameVal, displayValue, confirmBox, Combo, FileList, editRules, ruleSummary, errorText, dagNameOf, Modal, tcValid } from "../ui.js";
+import { useLoad, hasVal, sameVal, displayValue, confirmBox, Combo, DateInput, DateTimeInput, FileList, editRules, ruleSummary, errorText, dagNameOf, Modal, tcValid } from "../ui.js";
 import { stateBadge, openRecord, refreshSession, sendReport } from "./records.js";
 
 const clone = (x) => JSON.parse(JSON.stringify(x));
@@ -582,20 +582,6 @@ function NumberInput({ id, value, onChange, unit, integer, w }) {
     ${bad && html`<p class="err">${integer ? "Tam sayı girin." : "Sayı girin; ondalık için virgül veya nokta kullanabilirsiniz."}</p>`}`;
 }
 
-// REDCap keeps date-times as "YYYY-MM-DD HH:MM[:SS]"; the browser input uses a "T".
-const toLocalInput = (v) => String(v || "").replace(" ", "T");
-const fromLocalInput = (v) => String(v || "").replace("T", " ");
-
-// A click anywhere in a date field opens the calendar, not only the small icon.
-// From the keyboard the date can still be typed; Alt+↓ opens the calendar.
-const openPicker = (e) => {
-  try {
-    e.currentTarget.showPicker?.();
-  } catch {
-    // Not allowed at this moment (e.g. already open); the field still works.
-  }
-};
-
 function Editor({ id, field, value, calc, onChange }) {
   const t = field.type;
   if (t === "readonly" || (field.readOnly && t !== "calc")) {
@@ -613,16 +599,8 @@ function Editor({ id, field, value, calc, onChange }) {
   if (t === "text") return html`<input id=${id} class=${"input" + (field.w ? " w-" + field.w : "")} value=${value ?? ""} onInput=${(e) => onChange(e.target.value)} />`;
   if (t === "textarea") return html`<textarea id=${id} class="input" value=${value ?? ""} onInput=${(e) => onChange(e.target.value)}></textarea>`;
   if (t === "integer" || t === "number") return html`<${NumberInput} id=${id} value=${value} onChange=${onChange} unit=${field.unit} integer=${t === "integer"} w=${field.w} />`;
-  if (t === "date" && hasVal(value) && !/^\d{4}-\d{2}-\d{2}$/.test(String(value))) {
-    // A stored value the date picker cannot show would look empty; show it as text instead.
-    return html`<input id=${id} class="input w-m" value=${value} onInput=${(e) => onChange(e.target.value)} />
-      <p class="err">Tarih biçimi tanınmadı. YYYY-AA-GG biçiminde yazın (ör. 2025-03-14) ya da silip yeniden seçin.</p>`;
-  }
-  if (t === "date") return html`<input id=${id} type="date" class="input w-date" value=${value ?? ""} onClick=${openPicker} onInput=${(e) => onChange(e.target.value)} />`;
-  if (t === "datetime" || t === "datetime_seconds") {
-    return html`<input id=${id} type="datetime-local" step=${t === "datetime_seconds" ? 1 : 60} class="input w-m" value=${toLocalInput(value)}
-      onClick=${openPicker} onInput=${(e) => onChange(fromLocalInput(e.target.value))} />`;
-  }
+  if (t === "date") return html`<${DateInput} id=${id} value=${value} onChange=${onChange} />`;
+  if (t === "datetime" || t === "datetime_seconds") return html`<${DateTimeInput} id=${id} value=${value} seconds=${t === "datetime_seconds"} onChange=${onChange} />`;
   if (t === "yesno") {
     return html`<div class="seg" role="radiogroup" aria-labelledby=${id + "-l"}>
       ${[{ code: "1", label: "Evet" }, { code: "0", label: "Hayır" }].map((o) => html`<button type="button" role="radio" aria-checked=${value === o.code} aria-pressed=${value === o.code} onClick=${() => onChange(value === o.code ? "" : o.code)}>${o.label}</button>`)}
